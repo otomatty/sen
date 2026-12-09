@@ -49,12 +49,17 @@ const batchOptions = { windowMs: 300, maxWaitMs: 1000 };
 test("通知のまとめは待機時間に上限があり、最新 50 件を保持する", () => {
   const first = mergePending(null, batch, 1000, batchOptions, "first");
   expect(first).toMatchObject({ firstAt: 1000, nextAt: 1300, attempts: 0, events: [created] });
-  const second = mergePending({ ...first, attempts: 2 }, { ...batch, events: [state] }, 1200, batchOptions, "second");
-  expect(second).toMatchObject({ firstAt: 1000, nextAt: 1500, attempts: 2, events: [created, state] });
+  const second = mergePending(first, { ...batch, events: [state] }, 1200, batchOptions, "second");
+  expect(second).toMatchObject({ firstAt: 1000, nextAt: 1500, attempts: 0, events: [created, state] });
   const more = Array.from({ length: 49 }, (_, index) => ({ ...state, at: 1900 + index }));
   const third = mergePending(second, { ...batch, events: more }, 1900, batchOptions, "third");
-  expect(third).toMatchObject({ firstAt: 1000, nextAt: 2000, attempts: 2 });
+  expect(third).toMatchObject({ firstAt: 1000, nextAt: 2000, attempts: 0 });
   expect(third.events).toEqual([state, ...more]);
+
+  const retrying = { ...first, attempts: 1, nextAt: 32_000 };
+  const laterState = { ...state, at: 2500 };
+  const mergedRetry = mergePending(retrying, { ...batch, events: [laterState] }, 2500, batchOptions, "retry");
+  expect(mergedRetry).toMatchObject({ firstAt: 1000, nextAt: 32_000, attempts: 1, events: [created, laterState] });
 });
 
 test("送信済みの出来事は同じ内容の重複も 1 件ずつ取り除く", () => {

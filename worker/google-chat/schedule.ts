@@ -9,7 +9,9 @@ export async function scheduleGoogleChat(env: Env, ws: WorkspaceRow, changes: Ch
   try {
     if (!env.REALTIME) return;
     const activities = changes.filter((ch) => ch.entity === "activity" && ch.op === "upsert" && ch.data != null);
-    const commentIds = changes.filter((ch) => ch.entity === "comment" && ch.op === "upsert").map((ch) => ch.entityId);
+    const commentIds = changes
+      .filter((ch) => ch.entity === "comment" && ch.op === "upsert" && ch.created === true)
+      .map((ch) => ch.entityId);
     if (!activities.length && !commentIds.length) return;
 
     // 読み込んだだけで移行 SQL まで進まないよう、db.ts は処理するときだけ読む。
@@ -26,13 +28,11 @@ export async function scheduleGoogleChat(env: Env, ws: WorkspaceRow, changes: Ch
       if (kind) add(issueId, { kind, actorId, via: via ?? null, at: createdAt, data });
     }
     if (commentIds.length) {
-      const now = Date.now();
       const comments = await all<{ id: string; issue_id: string; user_id: string; created_at: number; via: string | null }>(
         env.DB,
         `SELECT id, issue_id, user_id, created_at, via FROM comments
-         WHERE workspace_id = ? AND edited_at IS NULL AND created_at BETWEEN ? AND ?
-           AND id IN (SELECT value FROM json_each(?))`,
-        ws.id, now - 60_000, now, JSON.stringify(commentIds),
+         WHERE workspace_id = ? AND id IN (SELECT value FROM json_each(?))`,
+        ws.id, JSON.stringify(commentIds),
       );
       for (const row of comments) {
         add(row.issue_id, { kind: "comment", actorId: row.user_id, via: row.via, at: row.created_at, data: { commentId: row.id } });

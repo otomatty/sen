@@ -64,7 +64,9 @@ export function mergePending(
     ...incoming,
     events: [...(existing?.events ?? []), ...incoming.events].slice(-50),
     firstAt,
-    nextAt: Math.min(firstAt + opts.maxWaitMs, now + opts.windowMs),
+    nextAt: existing && existing.attempts > 0
+      ? existing.nextAt
+      : Math.min(firstAt + opts.maxWaitMs, now + opts.windowMs),
     attempts: existing?.attempts ?? 0,
     token,
   };
