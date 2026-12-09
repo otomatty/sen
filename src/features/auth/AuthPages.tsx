@@ -4,7 +4,7 @@ import { AlertTriangle, Check, Link2Off } from "lucide-react";
 import { api } from "../../lib/api";
 import { Avatar, Button, Spinner } from "../../components/ui";
 import { GoogleIcon, Logo } from "../../components/icons";
-import { acceptPendingInvitation, devSignIn, lastWorkspaceKey, loadSession, logout, logoutCurrentAccount, pickWorkspaceKey, prepareAddAccount, signInWithGoogle, switchAccount, useSession } from "../../app/session";
+import { acceptPendingInvitation, devSignIn, lastWorkspaceKey, loadSession, logout, logoutCurrentAccount, pickWorkspaceKey, prepareAddAccount, signInWithGoogle, switchAccount, takeAccountDeletionNotice, useSession } from "../../app/session";
 import { formatDateTime } from "../../lib/utils";
 import type { InvitePreview, PendingInvitation, Role } from "../../../shared/types";
 
@@ -206,6 +206,11 @@ export function LoginPage() {
   const next = safePath(params.get("next"));
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [deletionNotice, setDeletionNotice] = useState<string | null>(null);
+  useEffect(() => {
+    const notice = takeAccountDeletionNotice();
+    if (notice) setDeletionNotice(notice);
+  }, []);
 
   // ブラウザ内デモには Google が戻ってくる先のサーバーが無いので、デモ用のアカウントでログインする
   const demoSignIn = async () => {
@@ -242,6 +247,7 @@ export function LoginPage() {
           errorCallbackURL={next ? `/login?next=${encodeURIComponent(next)}` : "/login"}
           error={authErrorMessage(params.get("error"))}
         />
+        {deletionNotice && <div role="status">{deletionNotice}</div>}
       </div>
     </AuthLayout>
   );

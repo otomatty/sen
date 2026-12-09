@@ -8,7 +8,7 @@ import type { AuditRow } from "../../shared/audit-query";
 import type { AccountDeletionPreview, BootstrapPayload, InvitationCreateResponse, Me, Mutation } from "../../shared/types";
 import { USER_REFS } from "../../worker/user-refs";
 import { workspaceDeleteStatements } from "../../worker/workspace-delete";
-import { devSignIn, inviteToken, uniqueEmail } from "./helpers";
+import { devSignIn, dismissWelcome, inviteToken, uniqueEmail } from "./helpers";
 
 const CLIENT = { "x-sen-client": "1" };
 
@@ -260,4 +260,97 @@ test("workspace_id を持つすべてのテーブルを削除する。監査ロ�
   for (const child of ["attachment_refs", "oauth_access_tokens", "oauth_refresh_used"]) {
     expect(statements.some((sql) => sql.startsWith(`DELETE FROM ${child} WHERE`))).toBe(true);
   }
+});
+
+async function openDeletionDialog(page: Page, ws: string) {
+  await page.goto(`/${ws}/settings`);
+  await dismissWelcome(page);
+  await page.getByRole("link", { name: "プロフィールと表示" }).click();
+  await page.getByRole("button", { name: "アカウントを削除…", exact: true }).click();
+  return page.getByTestId("delete-account-dialog");
+}
+
+test("ワークスペースごとの扱いを確認し、メールアドレスを入力してアカウントを削除できる", async ({ page, browser }) => {
+  const email = await devSignIn(page);
+  const own = await createWorkspace(page, "自分だけのワークスペース");
+  const otherContext = await browser.newContext();
+  try {
+    const other = await otherContext.newPage();
+    await devSignIn(other);
+    const joined = await createWorkspace(other, "一般メンバーのワークスペース");
+    await accept(page, (await invite(other, joined, email)).link);
+
+    const dialog = await openDeletionDialog(page, own);
+    await expect(dialog.getByText("このワークスペースから外れます", { exact: true })).toBeVisible();
+    await expect(dialog.getByText("あなたしかいないため、ワークスペースごと削除されます", { exact: true })).toBeVisible();
+    const remove = dialog.getByRole("button", { name: "アカウントを削除する" });
+    const confirmation = dialog.getByLabel(`確認のため、メールアドレス（${email}）を入力してください`);
+    await expect(remove).toBeDisabled();
+    await confirmation.fill(uniqueEmail());
+    await expect(remove).toBeDisabled();
+    await confirmation.fill(email.toUpperCase());
+    await expect(remove).toBeEnabled();
+    await remove.click();
+
+    await expect(page).toHaveURL(/\/login$/);
+    const notice = page.getByTestId("login-form").getByRole("status");
+    await expect(notice).toHaveText("アカウントを削除しました");
+    await page.reload();
+    await expect(page.getByTestId("login-form")).toBeVisible();
+    await expect(notice).toHaveCount(0);
+  } finally {
+    await otherContext.close();
+  }
+});
+
+test("自分が唯一の管理者のワークスペースにほかのメンバーがいると削除できない", async ({ page, browser }) => {
+  const email = await devSignIn(page);
+  const ws = await createWorkspace(page, "管理者は自分だけのワークスペース");
+  const otherContext = await browser.newContext();
+  try {
+    const other = await otherContext.newPage();
+    const otherEmail = await devSignIn(other);
+    await accept(other, (await invite(page, ws, otherEmail)).link);
+
+    const dialog = await openDeletionDialog(page, ws);
+    await expect(dialog.getByText("ほかのメンバーを管理者にしてから削除してください")).toBeVisible();
+    await expect(dialog.getByRole("link", { name: "メンバーの設定" })).toHaveAttribute("href", `/${ws}/settings/members`);
+    await dialog.getByLabel("確認のため、メールアドレス").fill(email);
+    await expect(dialog.getByRole("button", { name: "アカウントを削除する" })).toBeDisabled();
+  } finally {
+    await otherContext.close();
+  }
+});
+
+test("古いセッションでは再ログインの案内が出て削除できない", async ({ page }) => {
+  const email = await devSignIn(page);
+  const ws = await createWorkspace(page, "再ログインを確認するワークスペース");
+  await json(await page.request.post("/api/dev/age-session", { headers: CLIENT }));
+
+  const dialog = await openDeletionDialog(page, ws);
+  await expect(dialog.getByText("安全のため、もう一度ログインしてから削除してください")).toBeVisible();
+  await expect(dialog.getByRole("button", { name: "Google でログインし直す" })).toBeVisible();
+  await dialog.getByLabel("確認のため、メールアドレス").fill(email);
+  await expect(dialog.getByRole("button", { name: "アカウントを削除する" })).toBeDisabled();
+});
+
+test("スマホ幅で再ログインから戻ったときに削除ダイアログが画面内に開く", async ({ page }) => {
+  const viewport = { width: 390, height: 844 };
+  await page.setViewportSize(viewport);
+  await devSignIn(page);
+  const ws = await createWorkspace(page, "スマホ幅で確認するワークスペース");
+  const profile = `/${ws}/settings/profile`;
+  await page.goto(`${profile}?delete=1`);
+  await dismissWelcome(page);
+
+  const dialog = page.getByTestId("delete-account-dialog");
+  await expect(dialog.getByText("ワークスペースごとの扱い")).toBeVisible();
+  await expect(page).toHaveURL(new RegExp(`${profile}$`));
+  const box = (await dialog.boundingBox())!;
+  expect(box.x).toBeGreaterThanOrEqual(0);
+  expect(box.y).toBeGreaterThanOrEqual(0);
+  expect(box.x + box.width).toBeLessThanOrEqual(viewport.width);
+  expect(box.y + box.height).toBeLessThanOrEqual(viewport.height);
+  await dialog.getByRole("button", { name: "キャンセル" }).click();
+  await expect(dialog).toBeHidden();
 });

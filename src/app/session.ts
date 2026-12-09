@@ -49,6 +49,18 @@ function pendingInvitations(list: PendingInvitation[] | undefined): PendingInvit
 const DEMO = typeof __SEN_DEMO__ !== "undefined" && __SEN_DEMO__;
 
 const SESSION_CACHE = "sen:session";
+const ACCOUNT_DELETED = "sen:account-deleted";
+
+/** 削除したタブの、移動先で一度だけ表示する */
+export function takeAccountDeletionNotice(): string | null {
+  try {
+    if (sessionStorage.getItem(ACCOUNT_DELETED) !== "1") return null;
+    sessionStorage.removeItem(ACCOUNT_DELETED);
+    return "アカウントを削除しました";
+  } catch {
+    return null;
+  }
+}
 
 // 別タブへ「アカウントが変わった」と知らせる。送ったタブ自身には届かない
 const sessionChannel: BroadcastChannel | null = (() => {
@@ -196,6 +208,8 @@ export async function loadSession() {
     writeSessionCache(res.user, res.workspaces, defaultWorkspaceId, invitations);
     setCurrentUserId(res.user.id);
     useSession.setState({ status: "authed", user: res.user, workspaces: res.workspaces, invitations, defaultWorkspaceId });
+    const deletionNotice = takeAccountDeletionNotice();
+    if (deletionNotice) toast(deletionNotice, { kind: "success" });
     void refreshAccounts();
     return { ...res, invitations, defaultWorkspaceId };
   } catch (e) {
@@ -314,8 +328,7 @@ export async function devSignIn(email: string, name: string) {
 }
 
 /** オフライン、または未送信の変更があるあいだはアカウントを変えられない。変えられるときは null */
-export function canChangeAccount(): string | null {
-  const { syncStatus, pendingCount } = useData.getState();
+export function canChangeAccount({ syncStatus, pendingCount } = useData.getState()): string | null {
   if (syncStatus === "offline") return "オフラインのあいだは切り替えられません";
   if (pendingCount > 0) return `未送信の変更（${pendingCount}件）を送るまで切り替えられません`;
   return null;
@@ -347,21 +360,21 @@ async function queryOtherTabs(): Promise<{ pending: number; drafts: boolean; uns
   return { pending, drafts, unsavedIssueDrafts };
 }
 
-/** 切り替える前に、失われる書きかけを捨ててよいか確かめ、画面を止めて、保存と送信が終わるのを待つ。終わったら元に戻す関数を返す。やめたときは null。保存できた課題の下書きはアカウントごとに残るので、今のアカウントだけログアウトするときだけ確かめる。保存できなかった下書きは読み込み直すと消えるので、切り替えるときも確かめる */
-async function prepareAccountChange(label: string, opts: { logout?: boolean } = {}): Promise<(() => void) | null> {
+/** アカウントを変える前に、失われる書きかけを確かめ、画面を止めて保存と送信を待つ。元に戻す関数、または中止したときは null を返す */
+async function prepareAccountChange(label: string, endSession?: "ログアウト" | "アカウントを削除"): Promise<(() => void) | null> {
   const reason = canChangeAccount();
   if (reason) throw new Error(reason);
   const other = await queryOtherTabs();
   if (other.pending > 0) throw new Error(`別のタブに未送信の変更（${other.pending}件）があります。送り終わってから切り替えてください`);
   const user = useSession.getState().user;
-  const issueDraft = Boolean(opts.logout && user && hasIssueDraftForUser(user.id));
+  const issueDraft = Boolean(endSession && user && hasIssueDraftForUser(user.id));
   const unsavedIssue = hasUnsavedIssueDraft() || other.unsavedIssueDrafts;
-  // 読み込み直すと消える書きかけのコメントと、保存できなかった課題の下書きは、画面を止める前に確かめる。ほかのタブのものも含む。保存できた課題の下書きは、今のアカウントからログアウトするときだけ消える
+  // 書きかけのコメントと保存できなかった下書きは、ほかのタブのものも確かめる。保存済みの下書きも、ログアウトや削除で消える場合は確かめる
   if (issueDraft || unsavedIssue || hasCommentDraft() || other.drafts) {
     const ok = await confirmDialog({
       title: "書きかけの内容があります",
-      message: opts.logout
-        ? "作成中の課題の下書きや書きかけのコメントは、ログアウトすると失われます。ほかのタブのものも含みます。続けますか？"
+      message: endSession
+        ? `作成中の課題の下書きや書きかけのコメントは、${endSession}すると失われます。ほかのタブのものも含みます。続けますか？`
         : unsavedIssue
           ? "保存できなかった作成中の課題の下書きや、書きかけのコメントは、アカウントを切り替えると失われます。ほかのタブのものも含みます。続けますか？"
           : "書きかけのコメントは、アカウントを切り替えると失われます。ほかのタブのものも含みます。続けますか？",
@@ -435,13 +448,12 @@ export async function addAccount() {
   }
 }
 
-/** 今のアカウントだけログアウトし、残ったアカウントで開き直す */
-export async function logoutCurrentAccount() {
-  const release = await prepareAccountChange("ログアウトしています…", { logout: true });
-  if (!release) return;
+async function endCurrentAccount(action: "ログアウト" | "アカウントを削除", request: () => Promise<unknown>): Promise<boolean> {
+  const release = await prepareAccountChange(`${action}しています…`, action);
+  if (!release) return false;
   const user = useSession.getState().user;
   try {
-    await api("/api/accounts/sign-out", { body: {} });
+    await request();
   } catch (e) {
     release();
     throw e;
@@ -453,7 +465,25 @@ export async function logoutCurrentAccount() {
   }
   writeLocal(SESSION_CACHE, null);
   notifyOtherTabs();
+  if (action === "アカウントを削除") {
+    try {
+      sessionStorage.setItem(ACCOUNT_DELETED, "1");
+    } catch {
+      // 印を保存できなくても、開き直す
+    }
+  }
   window.location.assign("/");
+  return true;
+}
+
+/** 今のアカウントだけログアウトし、残ったアカウントで開き直す */
+export async function logoutCurrentAccount() {
+  await endCurrentAccount("ログアウト", () => api("/api/accounts/sign-out", { body: {} }));
+}
+
+/** 今のアカウントを削除し、残ったアカウントかログイン画面を開く */
+export function deleteCurrentAccount(confirmEmail: string): Promise<boolean> {
+  return endCurrentAccount("アカウントを削除", () => api("/api/me", { method: "DELETE", body: { confirmEmail } }));
 }
 
 /** セッションと手元のデータを消す（画面の移動はしない）。記録しているアカウントはすべてログアウトする */
