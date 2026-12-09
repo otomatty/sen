@@ -482,8 +482,11 @@ export async function logoutCurrentAccount() {
 }
 
 /** 今のアカウントを削除し、残ったアカウントかログイン画面を開く */
-export function deleteCurrentAccount(confirmEmail: string): Promise<boolean> {
-  return endCurrentAccount("アカウントを削除", () => api("/api/me", { method: "DELETE", body: { confirmEmail } }));
+export function deleteCurrentAccount(
+  confirmEmail: string,
+  workspaces: { id: string; outcome: "leave" | "delete_workspace" }[],
+): Promise<boolean> {
+  return endCurrentAccount("アカウントを削除", () => api("/api/me", { method: "DELETE", body: { confirmEmail, workspaces } }));
 }
 
 /** セッションと手元のデータを消す（画面の移動はしない）。記録しているアカウントはすべてログアウトする */

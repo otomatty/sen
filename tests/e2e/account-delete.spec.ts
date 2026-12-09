@@ -51,9 +51,14 @@ function preview(page: Page) {
   return page.request.get("/api/me/deletion").then(json<AccountDeletionPreview>);
 }
 
-function deleteAccount(page: Page, confirmEmail: string) {
+function confirmedWorkspaces({ workspaces }: AccountDeletionPreview) {
+  return workspaces.flatMap(({ id, outcome }) => outcome === "blocked" ? [] : [{ id, outcome }]);
+}
+
+async function deleteAccount(page: Page, confirmEmail: string, workspaces?: ReturnType<typeof confirmedWorkspaces>) {
   return page.request.delete("/api/me", {
-    headers: { ...CLIENT, origin: new URL(test.info().project.use.baseURL!).origin }, data: { confirmEmail },
+    headers: { ...CLIENT, origin: new URL(test.info().project.use.baseURL!).origin },
+    data: { confirmEmail, workspaces: workspaces ?? confirmedWorkspaces(await preview(page)) },
   });
 }
 
@@ -234,6 +239,58 @@ test("確認メールが違う場合と古いセッションでは削除でき�
     error: "安全のため、もう一度ログインしてから削除してください", code: "reauth_required",
   });
   expect((await bootstrap(page, ws)).me.email).toBe(email);
+});
+
+test("確認したワークスペースがないか形式が違うと 400 になる", async ({ page }) => {
+  const email = await devSignIn(page);
+  const ws = await createWorkspace(page, "確認内容が必要なワークスペース");
+  const before = await preview(page);
+  const [{ id }] = before.workspaces;
+
+  for (const data of [
+    { confirmEmail: email },
+    { confirmEmail: email, workspaces: { id, outcome: "delete_workspace" } },
+    { confirmEmail: email, workspaces: [null] },
+    { confirmEmail: email, workspaces: [{ outcome: "delete_workspace" }] },
+    { confirmEmail: email, workspaces: [{ id, outcome: "blocked" }] },
+  ]) {
+    const response = await page.request.delete("/api/me", { headers: CLIENT, data });
+    expect(response.status()).toBe(400);
+    expect(await response.json()).toEqual({ error: "確認した内容がありません。画面を開き直してください" });
+  }
+  expect(await preview(page)).toEqual(before);
+  expect((await bootstrap(page, ws)).me.email).toBe(email);
+});
+
+test("ほかの管理者が削除したあと、古い確認内容で削除すると 409 になりワークスペースが残る", async ({ page: owner, browser }) => {
+  const ownerEmail = await devSignIn(owner);
+  const ws = await createWorkspace(owner, "管理者が一人になるワークスペース");
+  const { workspace: { id } } = await bootstrap(owner, ws);
+  const userContext = await browser.newContext();
+  try {
+    const user = await userContext.newPage();
+    const userEmail = await devSignIn(user);
+    await accept(user, (await invite(owner, ws, userEmail)).link);
+    const userId = (await me(user)).user!.id;
+    await mutate(owner, ws, { type: "member.update", args: { userId, role: "admin" } });
+
+    const before = await preview(user);
+    expect(before.canDelete).toBe(true);
+    expect(confirmedWorkspaces(before)).toEqual([{ id, outcome: "leave" }]);
+    expect(confirmedWorkspaces(await preview(owner))).toEqual([{ id, outcome: "leave" }]);
+    expect(await json(await deleteAccount(owner, ownerEmail))).toEqual({ ok: true });
+
+    const rejected = await deleteAccount(user, userEmail, confirmedWorkspaces(before));
+    expect(rejected.status()).toBe(409);
+    expect(await rejected.json()).toEqual({ error: "ワークスペースの状態が変わりました。確認してからもう一度お試しください" });
+    expect((await me(user)).user?.id).toBe(userId);
+    expect((await bootstrap(user, ws)).workspace.id).toBe(id);
+    const updated = await preview(user);
+    expect(updated.canDelete).toBe(true);
+    expect(confirmedWorkspaces(updated)).toEqual([{ id, outcome: "delete_workspace" }]);
+  } finally {
+    await userContext.close();
+  }
 });
 
 test("同じブラウザに残るアカウントに切り替わる", async ({ page }) => {

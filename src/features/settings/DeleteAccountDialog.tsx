@@ -55,10 +55,13 @@ export function DeleteAccountDialog({ onClose }: { onClose: () => void }) {
 
   const removeAccount = async () => {
     if (!canDelete) return;
+    const workspaces = preview.workspaces.flatMap(({ id, outcome }) =>
+      outcome === "blocked" ? [] : [{ id, outcome }],
+    );
     setBusy(true);
     setError(null);
     try {
-      if (await deleteCurrentAccount(confirmEmail)) return;
+      if (await deleteCurrentAccount(confirmEmail, workspaces)) return;
     } catch (err) {
       const message = (err as Error).message;
       if (err instanceof ApiError && err.status === 403 && err.code === "reauth_required") {

@@ -100,6 +100,9 @@ function accountSwitched(c: Context<AppEnv>, userId: string): Response | null {
 
 export const ACCOUNT_DELETION_FRESH_MS = 24 * 60 * 60 * 1000;
 
+const INVALID_DELETION_CONFIRMATION = "確認した内容がありません。画面を開き直してください";
+const DELETION_WORKSPACES_CHANGED = "ワークスペースの状態が変わりました。確認してからもう一度お試しください";
+
 const DELETION_WORKSPACES = `
   WITH memberships AS (
     SELECT w.id, w.name, w.url_key AS urlKey, m.role,
@@ -185,9 +188,19 @@ async function signOutDeletedAccount(c: Context<AppEnv>, remainingTokens: string
 async function deleteAccount(c: Context<AppEnv>) {
   const { DB: db, FILES: files } = c.env;
   const { id: userId, email } = c.get("user");
-  const body = await readJson<{ confirmEmail?: unknown } | null>(c);
+  const body = await readJson<{ confirmEmail?: unknown; workspaces?: unknown } | null>(c);
   if (typeof body?.confirmEmail !== "string" || body.confirmEmail.toLowerCase() !== email.toLowerCase()) {
     return err(c, "確認のメールアドレスが一致しません");
+  }
+  if (!Array.isArray(body.workspaces)) return err(c, INVALID_DELETION_CONFIRMATION);
+  const confirmedRows: unknown[] = body.workspaces;
+  const confirmedWorkspaces = new Map<string, "leave" | "delete_workspace">();
+  for (const row of confirmedRows) {
+    if (!row || typeof row !== "object" || !("id" in row) || typeof row.id !== "string" ||
+        !("outcome" in row) || (row.outcome !== "leave" && row.outcome !== "delete_workspace")) {
+      return err(c, INVALID_DELETION_CONFIRMATION);
+    }
+    confirmedWorkspaces.set(row.id, row.outcome);
   }
   if (!isDeletionSessionFresh(c)) {
     return c.json({ error: "安全のため、もう一度ログインしてから削除してください", code: "reauth_required" }, 403);
@@ -195,6 +208,10 @@ async function deleteAccount(c: Context<AppEnv>) {
   const workspaces = await deletionWorkspaces(db, userId);
   const blockedMessage = deletionBlockedMessage(workspaces);
   if (blockedMessage) return err(c, blockedMessage, 409);
+  if (confirmedRows.length !== workspaces.length ||
+      workspaces.some(({ id, outcome }) => confirmedWorkspaces.get(id) !== outcome)) {
+    return err(c, DELETION_WORKSPACES_CHANGED, 409);
+  }
 
   const deletedWorkspaces = workspaces.filter(({ outcome }) => outcome === "delete_workspace");
   const deletedWorkspaceIds = new Set(deletedWorkspaces.map(({ id }) => id));
@@ -276,7 +293,7 @@ async function deleteAccount(c: Context<AppEnv>) {
   } catch (e) {
     if (e instanceof Error && e.message.includes("NOT NULL constraint failed: deleted_users.deleted_at")) {
       const current = await deletionWorkspaces(db, userId);
-      return err(c, deletionBlockedMessage(current) || "ワークスペースの状態が変わりました。確認してからもう一度お試しください", 409);
+      return err(c, deletionBlockedMessage(current) || DELETION_WORKSPACES_CHANGED, 409);
     }
     throw e;
   }
