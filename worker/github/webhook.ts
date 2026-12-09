@@ -16,7 +16,7 @@ interface RepoPayload {
 }
 
 /**
- * POST /api/github/webhook（環境変数の secret。環境変数で動いているワークスペース向け）と、
+ * POST /api/github/webhook（環境変数の secret。GITHUB_WORKSPACE のワークスペース向け。表のトークンに移ったあとも受け付ける）と、
  * POST /api/github/webhook/:workspaceId（そのワークスペースの接続の secret）。
  * 設定が無ければ 503（環境変数の受け口）。署名が無いか違うなら 401（ワークスペースごとの受け口は、接続が無いときも 401）。
  * 受け取れたら 202（ping と重複は 200）。届いたリポジトリが、その受け口のワークスペースのものでなければ 202 で無視する。
@@ -66,10 +66,12 @@ export async function handleGitHubWebhook(request: Request, env: Env, workspaceI
     if (workspaceId !== undefined && row.workspace_id !== workspaceId) return new Response(null, { status: 202 });
     const ws = await first<WorkspaceRow>(env.DB, "SELECT * FROM workspaces WHERE id = ?", row.workspace_id);
     if (!ws) return new Response(null, { status: 202 });
-    // 環境変数の受け口は、環境変数で動いているワークスペースだけ。接続を登録したワークスペースは、自分の受け口で受ける。
-    // 無効・期限切れのあいだも受け付けて、順番待ちに残す（動き出すのは、トークンを差し替えてから）
+    // 古い受け口（環境変数の secret）は GITHUB_WORKSPACE のワークスペース専用。表のトークンに移ったあとも、既存の hook のために受け付け続ける。
+    // ワークスペースごとの受け口は、表の接続のワークスペースだけ。
+    // 無効・期限切れのあいだも受け付けて、順番待ちに残す（動き出すのは、トークンを差し替えてから）。接続を外したワークスペースは捨てる
     const cfg = await loadGitHubConfig(env, ws);
-    if (!cfg || cfg.source !== (workspaceId === undefined ? "env" : "table")) return new Response(null, { status: 202 });
+    if (!cfg) return new Response(null, { status: 202 });
+    if (workspaceId === undefined ? ws.url_key !== env.GITHUB_WORKSPACE?.trim() : cfg.source !== "table") return new Response(null, { status: 202 });
 
     if (repo.fullName !== row.full_name) {
       try {

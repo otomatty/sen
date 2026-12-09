@@ -496,6 +496,31 @@ test.describe.serial("環境変数のワークスペースで接続を外す", (
     const created = githubMock.requests.filter((item) => item.method === "POST" && item.path === "/repos/acme/env-widgets/issues" && item.token === A2);
     expect(created.length).toBeGreaterThan(0);
   });
+
+  test("表のトークンに移っても、古い受け口は環境変数の secret の配送を受け付ける。接続を外すと捨てる", async () => {
+    // 前のテストの終わりで、表のトークンに移っている。既存の hook は古い受け口のまま
+    expect(await getConnection(admin, ws)).toMatchObject({ source: "table" });
+    const repo = githubMock.repos.get("acme/env-widgets")!;
+    const issueAt = (number: number, title: string) => {
+      const at = new Date().toISOString();
+      githubMock.issues.push({
+        id: githubMock.nextIssueId++, number, fullName: "acme/env-widgets", title, body: "", state: "open", state_reason: null,
+        labels: [], assignees: [], created_at: at, updated_at: at, user: { login: "someone" },
+      });
+      return JSON.stringify({ action: "opened", issue: { number }, repository: { id: repo.id, full_name: "acme/env-widgets" }, sender: { login: "someone" } });
+    };
+    const legacy = "/api/github/webhook";
+    const accepted = issueAt(91, "古い受け口から届いた課題");
+    expect((await deliver(admin, legacy, "issues", accepted, ENV_SECRET)).status()).toBe(202);
+    await expect.poll(async () => (await bootstrap(admin, ws)).issues.some((issue) => issue.title === "古い受け口から届いた課題"), { timeout: 15_000 }).toBe(true);
+
+    const del = await admin.request.delete("/api/github/connection", { params: { ws }, headers: CLIENT });
+    expect(del.status(), await del.text()).toBe(200);
+    const dropped = issueAt(92, "外したあとに届いた課題");
+    expect((await deliver(admin, legacy, "issues", dropped, ENV_SECRET)).status()).toBe(202);
+    await new Promise((resolve) => setTimeout(resolve, 2000));
+    expect((await bootstrap(admin, ws)).issues.some((issue) => issue.title === "外したあとに届いた課題")).toBe(false);
+  });
 });
 
 async function adminWithWorkspace(browser: Browser, contexts: BrowserContext[], name: string): Promise<{ page: Page; ws: string }> {

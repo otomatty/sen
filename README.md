@@ -189,7 +189,7 @@ bunx wrangler secret put GITHUB_TOKEN
 bunx wrangler secret put GITHUB_WEBHOOK_SECRET
 ```
 
-環境変数で動くワークスペースは、`GITHUB_WORKSPACE` の 1 つだけです。Webhook の URL は `https://<Sen のドメイン>/api/github/webhook`、secret は `GITHUB_WEBHOOK_SECRET` の値です。
+環境変数で動くワークスペースは、`GITHUB_WORKSPACE` の 1 つだけです。Webhook の URL は `https://<Sen のドメイン>/api/github/webhook`、secret は `GITHUB_WEBHOOK_SECRET` の値です。表のトークンに移ったあとも、既存の hook は古い受け口で受け付け続けます。hook を作り直すと、ワークスペースごとの受け口に移ります。
 
 手元で試すときは、`.env.local` に同じ名前で書きます。
 
