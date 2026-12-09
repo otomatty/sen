@@ -8,7 +8,8 @@ import type { Env, WorkspaceRow } from "../env";
 import { MutationError } from "../mutations";
 import { loadEntity, notifyRealtime, writeChanges } from "../sync";
 import { GitHubError, createHook, deleteHook, getRepo } from "./api";
-import { githubConfig, githubRealtime, githubWebhookUrl, isGitHubTarget } from "./config";
+import { githubRealtime, githubWebhookUrl, loadGitHubConfig, type GitHubConfig } from "./config";
+import { STATUS_MESSAGES } from "./connection";
 
 const HOOK_EVENTS = ["issues", "issue_comment", "pull_request"];
 const REPO_NAME = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
@@ -25,10 +26,13 @@ interface RepoRow {
 }
 
 export async function readGitHubStatus(env: Env, ws: WorkspaceRow, origin: string): Promise<GitHubStatus> {
-  if (!isGitHubTarget(env, ws.url_key)) return { enabled: false, login: null, error: null, webhookUrl: "" };
-  const webhookUrl = githubWebhookUrl(origin);
+  const cfg = await loadGitHubConfig(env, ws);
+  if (!cfg) return { enabled: false, login: null, error: null, webhookUrl: "" };
+  const webhookUrl = githubWebhookUrl(origin, cfg.source === "table" ? ws.id : undefined);
+  // 無効・期限切れのあいだは、GitHub に問い合わせない（同期も止まっている）
+  if (cfg.status !== "active") return { enabled: true, login: null, error: STATUS_MESSAGES[cfg.status], webhookUrl };
   try {
-    const res = await githubRealtime(env, ws.id, "/github/status");
+    const res = await githubRealtime(env, ws.id, "/github/status", { workspaceId: ws.id });
     if (!res.ok) return { enabled: true, login: null, error: "GitHub の状態を読み取れませんでした", webhookUrl };
     const body = (await res.json()) as { login?: unknown; error?: unknown };
     return {
@@ -53,7 +57,7 @@ export async function linkGitHubRepo(
   ip?: string | null,
 ): Promise<GitHubRepo> {
   assertAdmin(role);
-  const cfg = requireTarget(env, ws);
+  const cfg = await requireTarget(env, ws);
   const teamId = typeof body.teamId === "string" ? body.teamId : "";
   const repoName = typeof body.repo === "string" ? body.repo.trim() : "";
   if (!REPO_NAME.test(repoName) || repoName.length > 200) fail("リポジトリは owner/name の形で指定してください");
@@ -90,7 +94,7 @@ export async function linkGitHubRepo(
   let hookId: number | null = null;
   try {
     const hook = await createHook(cfg, parts.owner, parts.repo, {
-      url: githubWebhookUrl(origin),
+      url: githubWebhookUrl(origin, cfg.source === "table" ? ws.id : undefined),
       secret: cfg.webhookSecret,
       events: HOOK_EVENTS,
     });
@@ -125,36 +129,35 @@ export async function updateGitHubRepo(
   env: Env, ws: WorkspaceRow, role: Role, teamId: string, patch: GitHubRepoPatch, userId: string, ip?: string | null,
 ): Promise<GitHubRepo> {
   assertAdmin(role);
-  requireTarget(env, ws);
   const row = await repoRow(env.DB, ws.id, teamId);
   const draft = await assertState(env.DB, teamId, patch.prDraftStateId);
   const open = await assertState(env.DB, teamId, patch.prOpenStateId);
   const merged = await assertState(env.DB, teamId, patch.prMergedStateId);
   const now = Date.now();
-  const changes: Record<string, { from: string | null; to: string | null }> = {};
-  if (draft !== undefined && draft !== row.pr_draft_state_id) {
-    changes.prDraftStateId = { from: row.pr_draft_state_id, to: draft };
-  }
-  if (open !== undefined && open !== row.pr_open_state_id) {
-    changes.prOpenStateId = { from: row.pr_open_state_id, to: open };
-  }
-  if (merged !== undefined && merged !== row.pr_merged_state_id) {
-    changes.prMergedStateId = { from: row.pr_merged_state_id, to: merged };
-  }
+  // 渡された列だけを変える。監査は、変わる列だけを UPDATE の直前の値と比べて記録する（同時に変えても from がずれない）
+  const columns: [column: string, key: string, to: string | null][] = [];
+  if (draft !== undefined) columns.push(["pr_draft_state_id", "prDraftStateId", draft]);
+  if (open !== undefined) columns.push(["pr_open_state_id", "prOpenStateId", open]);
+  if (merged !== undefined) columns.push(["pr_merged_state_id", "prMergedStateId", merged]);
   await env.DB.batch([
+    ...(columns.length > 0 ? [stmt(env.DB,
+      `INSERT INTO audit_logs (id, workspace_id, actor_id, via, action, target_type, target_id, data, ip_address, created_at)
+       SELECT ?, workspace_id, ?, NULL, 'github.repo_update', 'team', team_id,
+         json_remove(json_object('repo', full_name, ${columns.map(([column, key]) => `'${key}', json_object('from', ${column}, 'to', ?)`).join(", ")}),
+           ${columns.map(([column, key]) => `CASE WHEN ${column} IS ? THEN '$.${key}' ELSE '$.-' END`).join(", ")}),
+         ?, ?
+       FROM github_repos
+       WHERE team_id = ? AND workspace_id = ? AND repo_id = ? AND (${columns.map(([column]) => `${column} IS NOT ?`).join(" OR ")})`,
+      crypto.randomUUID(), userId,
+      ...columns.map(([, , to]) => to), ...columns.map(([, , to]) => to),
+      ip ?? null, now, teamId, ws.id, row.repo_id,
+      ...columns.map(([, , to]) => to),
+    )] : []),
     stmt(env.DB,
-      `UPDATE github_repos
-       SET pr_draft_state_id = ?, pr_open_state_id = ?, pr_merged_state_id = ?, updated_at = ?
+      `UPDATE github_repos SET ${[...columns.map(([column]) => `${column} = ?`), "updated_at = ?"].join(", ")}
        WHERE team_id = ? AND workspace_id = ? AND repo_id = ?`,
-      draft === undefined ? row.pr_draft_state_id : draft,
-      open === undefined ? row.pr_open_state_id : open,
-      merged === undefined ? row.pr_merged_state_id : merged,
-      now, teamId, ws.id, row.repo_id,
+      ...columns.map(([, , to]) => to), now, teamId, ws.id, row.repo_id,
     ),
-    ...(Object.keys(changes).length > 0 ? [auditStatement(env.DB, {
-      workspaceId: ws.id, actorId: userId, action: "github.repo_update", targetType: "team", targetId: teamId,
-      data: { repo: row.full_name, ...changes }, ip, now,
-    }, true)] : []),
   ]);
   return publishRepo(env, ws.id, teamId);
 }
@@ -163,10 +166,11 @@ export async function unlinkGitHubRepo(
   env: Env, ws: WorkspaceRow, role: Role, teamId: string, userId: string | null = null, ip?: string | null,
 ): Promise<void> {
   assertAdmin(role);
-  const cfg = requireTarget(env, ws);
+  // 接続を外したあとや、トークンが無効なあとでも、連携の解除はできる。使えるトークンがあるときだけ、hook を消しに行く
+  const cfg = await loadGitHubConfig(env, ws);
   const row = await repoRow(env.DB, ws.id, teamId);
   const parts = splitFullName(row.full_name);
-  if (row.hook_id != null && parts) {
+  if (cfg && cfg.status === "active" && row.hook_id != null && parts) {
     try {
       await deleteHook(cfg, parts.owner, parts.repo, row.hook_id);
     } catch (e) {
@@ -245,9 +249,11 @@ async function assertState(db: D1Database, teamId: string, id: string | null | u
   return id;
 }
 
-function requireTarget(env: Env, ws: WorkspaceRow) {
-  const cfg = githubConfig(env);
-  if (!cfg || cfg.workspaceKey !== ws.url_key) fail("このワークスペースでは GitHub 連携が設定されていません", 404);
+/** 連携の設定があり、トークンが使えるとき。無ければ 404、無効・期限切れなら 409 */
+async function requireTarget(env: Env, ws: WorkspaceRow): Promise<GitHubConfig> {
+  const cfg = await loadGitHubConfig(env, ws);
+  if (!cfg) fail("このワークスペースでは GitHub 連携が設定されていません", 404);
+  if (cfg.status !== "active") fail(STATUS_MESSAGES[cfg.status], 409);
   return cfg;
 }
 

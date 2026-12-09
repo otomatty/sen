@@ -375,7 +375,7 @@ test("workspace_id を持つすべてのテーブルを削除する。監査ロ�
     .filter(([table, column]) => table !== "audit_logs" && column === "workspace_id")
     .map(([table]) => table);
   const db = { prepare: (sql: string) => ({ bind: () => sql }) } as unknown as D1Database;
-  const statements = workspaceDeleteStatements(db, "workspace-id") as unknown as string[];
+  const statements = workspaceDeleteStatements(db, "workspace-id", { groupId: "group-id", now: 0 }) as unknown as string[];
   const directDeletes = statements.flatMap((sql) => /^DELETE FROM (\w+) WHERE workspace_id = \?$/.exec(sql)?.[1] ?? []);
   expect(directDeletes.sort()).toEqual(expected.sort());
   expect(statements).toContain("DELETE FROM workspaces WHERE id = ?");

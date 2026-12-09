@@ -1,0 +1,468 @@
+// ワークスペースごとの GitHub の接続（sen-bot の fine-grained PAT）。
+// 環境変数の対象（github-e2e）とは別のワークスペースを作り、表に置いたトークンで同期が動くことを確かめる。
+// 表に行が無い github-e2e が今までどおり動くことは、github.spec.ts が確かめる。
+
+import { randomUUID } from "node:crypto";
+import { spawnSync } from "node:child_process";
+import type { Server } from "node:http";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { expect, test, type Browser, type BrowserContext, type Page } from "@playwright/test";
+import type { AuditAction } from "../../shared/audit";
+import type { BootstrapPayload, GitHubConnection, GitHubStatus } from "../../shared/types";
+import { GitHubKeyError, decryptSecret, encryptSecret } from "../../worker/github/credentials";
+import { githubSignature } from "../../worker/github/signature";
+import { devSignIn, inviteToken, uniqueEmail } from "./helpers";
+import { addGitHubRepo, githubMock, resetGitHubMock, startGitHubMock } from "./github-mock";
+
+const CLIENT = { "x-sen-client": "1" };
+const ENV_SECRET = "e2e-github-webhook-secret";
+const KEY = "c2VuLWUyZS1naXRodWItdG9rZW4ta2V5LTMyYnl0ZXM=";
+const A1 = "github_pat_e2e_conn_a_1111";
+const A2 = "github_pat_e2e_conn_a_2222";
+const A3 = "github_pat_e2e_conn_a_3333";
+const B1 = "github_pat_e2e_conn_b_4444";
+const B2 = "github_pat_e2e_conn_b_5555";
+const ALL_TOKENS = [A1, A2, A3, B1, B2];
+
+interface AuditEntry {
+  action: AuditAction;
+  actor_id: string | null;
+  data: string;
+}
+
+test("暗号化は往復で戻り、別のワークスペース ID や別の鍵では復号できない", async () => {
+  const env = { GITHUB_TOKEN_KEY: KEY };
+  const sealed = await encryptSecret(env, "workspace-a", A1);
+  expect(sealed.ciphertext).not.toContain(A1);
+  expect(await decryptSecret(env, "workspace-a", sealed.ciphertext, sealed.iv)).toBe(A1);
+  await expect(decryptSecret(env, "workspace-b", sealed.ciphertext, sealed.iv)).rejects.toBeInstanceOf(GitHubKeyError);
+  const other = { GITHUB_TOKEN_KEY: Buffer.alloc(32, 7).toString("base64") };
+  await expect(decryptSecret(other, "workspace-a", sealed.ciphertext, sealed.iv)).rejects.toBeInstanceOf(GitHubKeyError);
+  // IV は毎回変わる
+  const again = await encryptSecret(env, "workspace-a", A1);
+  expect(again.iv).not.toBe(sealed.iv);
+  expect(again.ciphertext).not.toBe(sealed.ciphertext);
+  await expect(encryptSecret({}, "workspace-a", A1)).rejects.toThrow("暗号化の鍵が設定されていません");
+  await expect(encryptSecret({ GITHUB_TOKEN_KEY: "c2hvcnQ=" }, "workspace-a", A1)).rejects.toBeInstanceOf(GitHubKeyError);
+});
+
+test("ワークスペースの削除で github_hook の後始末を予約し、模擬 GitHub の hook を消す。失敗すれば残る", () => {
+  const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
+  const run = spawnSync("bun", ["tests/e2e/github-sync-retry.ts", "--hook-cleanup"], { cwd: root, encoding: "utf8", timeout: 120_000 });
+  if (run.status !== 0) throw new Error([run.error?.message, run.stdout, run.stderr].filter(Boolean).join("\n"));
+});
+
+test.describe.serial("ワークスペースごとの GitHub の接続", () => {
+  test.describe.configure({ timeout: 90_000 });
+
+  let server: Server | undefined;
+  const contexts: BrowserContext[] = [];
+  let adminA: Page;
+  let adminB: Page;
+  let member: Page;
+  let wsA = "";
+  let wsB = "";
+  let idA = "";
+  let idB = "";
+  let teamA = "";
+  let teamB = "";
+  let origin = "";
+
+  test.beforeAll(async ({ browser }) => {
+    resetGitHubMock();
+    for (const token of ALL_TOKENS) githubMock.validTokens.add(token);
+    githubMock.owners.set("octo-user", "user");
+    addGitHubRepo("acme/conn-widgets");
+    addGitHubRepo("acme/conn-other");
+    server = await startGitHubMock();
+    ({ page: adminA, ws: wsA } = await adminWithWorkspace(browser, contexts, "接続 管理者 A"));
+    ({ page: adminB, ws: wsB } = await adminWithWorkspace(browser, contexts, "接続 管理者 B"));
+    const a = await bootstrap(adminA, wsA);
+    const b = await bootstrap(adminB, wsB);
+    idA = a.workspace.id;
+    idB = b.workspace.id;
+    teamA = a.teams[0].id;
+    teamB = b.teams[0].id;
+    origin = new URL(test.info().project.use.baseURL!).origin;
+    // 一般メンバー（A）
+    const email = uniqueEmail("conn-member");
+    const invited = await adminA.request.post("/api/invitations", { params: { ws: wsA }, headers: CLIENT, data: { emails: [email], role: "member" } });
+    expect(invited.ok(), await invited.text()).toBeTruthy();
+    const { results } = (await invited.json()) as { results: { link: string }[] };
+    const context = await browser.newContext();
+    contexts.push(context);
+    member = await context.newPage();
+    await devSignIn(member, { email, name: "接続 メンバー" });
+    const joined = await member.request.post(`/api/invite/${inviteToken(results[0].link)}/accept`, { headers: CLIENT, data: {} });
+    expect(joined.ok(), await joined.text()).toBeTruthy();
+  });
+
+  test.afterAll(async () => {
+    for (const context of contexts) await context.close();
+    await new Promise<void>((resolve, reject) => server?.close((err) => (err ? reject(err) : resolve())) ?? resolve());
+  });
+
+  test("管理者でない人は取得・登録・解除が 403", async () => {
+    const get = await member.request.get("/api/github/connection", { params: { ws: wsA } });
+    expect(get.status()).toBe(403);
+    const put = await member.request.put("/api/github/connection", { params: { ws: wsA }, headers: CLIENT, data: { token: A1, owner: "acme", expiresAt: null } });
+    expect(put.status()).toBe(403);
+    const del = await member.request.delete("/api/github/connection", { params: { ws: wsA }, headers: CLIENT });
+    expect(del.status()).toBe(403);
+    expect(await getConnection(adminA, wsA)).toMatchObject({ source: null, status: null });
+  });
+
+  test("入力の誤り、使えないトークン、見えない連携先は 400 で保存されない", async () => {
+    const bad: Record<string, unknown>[] = [
+      { token: "", owner: "acme", expiresAt: null },
+      { token: "x".repeat(256), owner: "acme", expiresAt: null },
+      { token: "github pat", owner: "acme", expiresAt: null },
+      { token: A1, owner: "", expiresAt: null },
+      { token: A1, owner: "-acme", expiresAt: null },
+      { token: A1, owner: "acme/widgets", expiresAt: null },
+      { token: A1, owner: "acme", expiresAt: Date.now() - 1000 },
+      { token: A1, owner: "acme", expiresAt: "tomorrow" },
+    ];
+    for (const data of bad) {
+      const res = await adminA.request.put("/api/github/connection", { params: { ws: wsA }, headers: CLIENT, data });
+      expect(res.status(), JSON.stringify(data)).toBe(400);
+    }
+    // 模擬 GitHub が 401 を返すトークン
+    const rejected = await adminA.request.put("/api/github/connection", {
+      params: { ws: wsA }, headers: CLIENT, data: { token: "github_pat_e2e_not_registered", owner: "acme", expiresAt: null },
+    });
+    expect(rejected.status()).toBe(400);
+    expect(((await rejected.json()) as { error: string }).error).toBe("トークンが使えません");
+    // 連携先が Organization にもユーザーにも見えない
+    const ghost = await adminA.request.put("/api/github/connection", { params: { ws: wsA }, headers: CLIENT, data: { token: A1, owner: "ghost-org", expiresAt: null } });
+    expect(ghost.status()).toBe(400);
+    expect(await getConnection(adminA, wsA)).toMatchObject({ source: null, status: null });
+    expect(await auditActions(adminA, wsA)).not.toContain("github.connect");
+  });
+
+  test("正しいトークンは暗号化して保存され、取得してもトークン本体は返らず、監査ログに 1 件残る", async () => {
+    const res = await adminA.request.put("/api/github/connection", {
+      params: { ws: wsA }, headers: CLIENT, data: { token: A1, owner: "acme", expiresAt: Date.now() + 86_400_000 },
+    });
+    const text = await res.text();
+    expect(res.status(), text).toBe(200);
+    expectNoTokens(text);
+    const connection = JSON.parse(text) as GitHubConnection;
+    expect(connection).toMatchObject({
+      source: "table", status: "active", login: "sen-bot", owner: "acme", tokenLast4: "1111", lastError: null,
+      webhookUrl: `${origin}/api/github/webhook/${idA}`,
+    });
+    expect(connection.webhookSecret).toMatch(/^[0-9a-f]{64}$/);
+    expect(connection.expiresAt).toBeGreaterThan(Date.now());
+
+    const got = await adminA.request.get("/api/github/connection", { params: { ws: wsA } });
+    const gotText = await got.text();
+    expectNoTokens(gotText);
+    expect(JSON.parse(gotText)).toEqual(connection);
+
+    const entries = await auditEntries(adminA, wsA, "github.connect");
+    expect(entries).toHaveLength(1);
+    const data = JSON.parse(entries[0].data) as Record<string, unknown>;
+    expect(data).toMatchObject({ login: "sen-bot", owner: "acme", tokenLast4: "1111" });
+    expect(Object.keys(data).sort()).toEqual(["expiresAt", "login", "owner", "tokenLast4"]);
+    expectNoTokens(JSON.stringify(await auditEntries(adminA, wsA)));
+
+    // 状態・ブートストラップにもトークンは出ない
+    const status = await adminA.request.get("/api/github/status", { params: { ws: wsA } });
+    const statusText = await status.text();
+    expectNoTokens(statusText);
+    expect((JSON.parse(statusText) as GitHubStatus)).toMatchObject({ enabled: true, login: "sen-bot", error: null, webhookUrl: connection.webhookUrl });
+    expectNoTokens(JSON.stringify(await bootstrap(adminA, wsA)));
+  });
+
+  test("差し替えでは secret が変わらず、token_replace が残る。連携先がユーザーでも登録できる", async () => {
+    const before = await getConnection(adminA, wsA);
+    const res = await adminA.request.put("/api/github/connection", { params: { ws: wsA }, headers: CLIENT, data: { token: A2, owner: "acme", expiresAt: null } });
+    expect(res.status(), await res.text()).toBe(200);
+    const after = (await res.json()) as GitHubConnection;
+    expect(after).toMatchObject({ source: "table", status: "active", tokenLast4: "2222", expiresAt: null });
+    expect(after.webhookSecret).toBe(before.webhookSecret);
+    const connects = await auditEntries(adminA, wsA, "github.connect");
+    expect(connects).toHaveLength(1);
+    const replaces = await auditEntries(adminA, wsA, "github.token_replace");
+    expect(replaces).toHaveLength(1);
+    expect(JSON.parse(replaces[0].data)).toEqual({ tokenLast4: { from: "1111", to: "2222" }, login: "sen-bot", owner: "acme", expiresAt: null });
+    expectNoTokens(JSON.stringify(replaces));
+
+    // B は連携先がユーザー（GET /orgs が 404 のあと GET /users で見える）
+    const b = await adminB.request.put("/api/github/connection", { params: { ws: wsB }, headers: CLIENT, data: { token: B1, owner: "octo-user", expiresAt: null } });
+    expect(b.status(), await b.text()).toBe(200);
+    const bConn = (await b.json()) as GitHubConnection;
+    expect(bConn.webhookSecret).not.toBe(after.webhookSecret);
+    expect(bConn.webhookUrl).toBe(`${origin}/api/github/webhook/${idB}`);
+  });
+
+  test("表のトークンで同期が動き、hook はワークスペースの URL と secret で作られる", async () => {
+    const connection = await getConnection(adminA, wsA);
+    const linked = await adminA.request.post("/api/github/repos", { params: { ws: wsA }, headers: CLIENT, data: { teamId: teamA, repo: "acme/conn-widgets" } });
+    expect(linked.status(), await linked.text()).toBe(200);
+    const hook = githubMock.hooks.find((item) => item.fullName === "acme/conn-widgets");
+    expect(hook?.url).toBe(`${origin}/api/github/webhook/${idA}`);
+    expect(hook?.secret).toBe(connection.webhookSecret);
+    expect(githubMock.requests.find((item) => item.method === "POST" && item.path === "/repos/acme/conn-widgets/hooks")?.token).toBe(A2);
+
+    await createIssue(adminA, wsA, teamA, "表のトークンで同期");
+    const remote = await waitMockIssue("acme/conn-widgets", "表のトークンで同期");
+    expect(remote).toBeTruthy();
+    const created = githubMock.requests.filter((item) => item.method === "POST" && item.path === "/repos/acme/conn-widgets/issues");
+    expect(created.length).toBeGreaterThan(0);
+    expect(created.every((item) => item.token === A2)).toBe(true);
+    await expect.poll(async () => (await bootstrap(adminA, wsA)).githubLinks.length).toBe(1);
+
+    // B も、自分のトークンでリポジトリを連携する
+    const linkedB = await adminB.request.post("/api/github/repos", { params: { ws: wsB }, headers: CLIENT, data: { teamId: teamB, repo: "acme/conn-other" } });
+    expect(linkedB.status(), await linkedB.text()).toBe(200);
+    expect(githubMock.requests.find((item) => item.method === "POST" && item.path === "/repos/acme/conn-other/hooks")?.token).toBe(B1);
+  });
+
+  test("同期中に 401 になると接続は invalid になり、監査が 1 件だけ残り、同期は止まる。差し替えで続きから動く", async () => {
+    githubMock.validTokens.delete(A2);
+    await createIssue(adminA, wsA, teamA, "止まる前の課題");
+    await expect.poll(async () => (await getConnection(adminA, wsA)).status, { timeout: 20_000 }).toBe("invalid");
+    const invalid = await getConnection(adminA, wsA);
+    expect(invalid.lastError).toBe("GitHub のトークンが無効です");
+    expect(invalid.lastCheckedAt).not.toBeNull();
+    let entries = await auditEntries(adminA, wsA, "github.token_invalid");
+    expect(entries).toHaveLength(1);
+    expect(entries[0].actor_id).toBeNull();
+    expect(JSON.parse(entries[0].data)).toEqual({ status: 401 });
+    const status = (await (await adminA.request.get("/api/github/status", { params: { ws: wsA } })).json()) as GitHubStatus;
+    expect(status).toMatchObject({ enabled: true, login: null });
+    expect(status.error).toContain("無効");
+    // 無効のあいだも、紐づけは見える
+    expect((await bootstrap(adminA, wsA)).githubRepos).toHaveLength(1);
+    // 無効のあいだは、リポジトリの連携を新しく作れない
+    const blocked = await adminA.request.post("/api/github/repos", { params: { ws: wsA }, headers: CLIENT, data: { teamId: teamA, repo: "acme/conn-widgets" } });
+    expect(blocked.status()).toBe(409);
+
+    // 止まっている間は、課題を作っても GitHub へ要求しない
+    await createIssue(adminA, wsA, teamA, "止まったあとの課題");
+    await new Promise((resolve) => setTimeout(resolve, 2500));
+    const settled = githubMock.requests.length;
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+    expect(githubMock.requests.length).toBe(settled);
+    expect(githubMock.issues.some((issue) => issue.title === "止まったあとの課題")).toBe(false);
+    entries = await auditEntries(adminA, wsA, "github.token_invalid");
+    expect(entries).toHaveLength(1);
+
+    // 差し替えると、待っていた分が続きから流れる
+    const replaced = await adminA.request.put("/api/github/connection", { params: { ws: wsA }, headers: CLIENT, data: { token: A3, owner: "acme", expiresAt: null } });
+    expect(replaced.status(), await replaced.text()).toBe(200);
+    expect(await getConnection(adminA, wsA)).toMatchObject({ status: "active", lastError: null, tokenLast4: "3333" });
+    await waitMockIssue("acme/conn-widgets", "止まる前の課題");
+    await waitMockIssue("acme/conn-widgets", "止まったあとの課題");
+    expect(await auditEntries(adminA, wsA, "github.token_replace")).toHaveLength(2);
+    expect(await auditEntries(adminA, wsA, "github.token_invalid")).toHaveLength(1);
+  });
+
+  test("ワークスペースごとの Webhook：正しい secret だけが通り、別のワークスペースのリポジトリの配送は無視される", async () => {
+    const a = await getConnection(adminA, wsA);
+    const b = await getConnection(adminB, wsB);
+    const repoA = githubMock.repos.get("acme/conn-widgets")!;
+    const repoB = githubMock.repos.get("acme/conn-other")!;
+    const secretA = a.webhookSecret!;
+    const secretB = b.webhookSecret!;
+
+    const urlA = `/api/github/webhook/${idA}`;
+    const urlB = `/api/github/webhook/${idB}`;
+    const ping = JSON.stringify({ zen: "keep it logically awesome" });
+    expect((await deliver(adminA, urlA, "ping", ping, secretA)).status()).toBe(200);
+    expect((await deliver(adminA, urlA, "ping", ping, secretB)).status()).toBe(401);
+    expect((await deliver(adminA, urlA, "ping", ping, ENV_SECRET)).status()).toBe(401);
+    expect((await deliver(adminA, urlA, "ping", ping, null)).status()).toBe(401);
+    expect((await deliver(adminA, urlB, "ping", ping, secretA)).status()).toBe(401);
+    expect((await deliver(adminA, `/api/github/webhook/${randomUUID()}`, "ping", ping, secretA)).status()).toBe(401);
+
+    // B のリポジトリに、あとで作られた Issue
+    const at = new Date().toISOString();
+    githubMock.issues.push({
+      id: githubMock.nextIssueId++, number: 1, fullName: "acme/conn-other", title: "B の Issue", body: "", state: "open", state_reason: null,
+      labels: [], assignees: [], created_at: at, updated_at: at, user: { login: "someone" },
+    });
+    const issueB = JSON.stringify({ action: "opened", issue: { number: 1 }, repository: { id: repoB.id, full_name: "acme/conn-other" }, sender: { login: "someone" } });
+    const fetchedB = () => githubMock.requests.filter((item) => item.method === "GET" && item.path === "/repos/acme/conn-other/issues/1").length;
+    // A の受け口には、A の secret で署名できても、B のリポジトリは受け付けない
+    expect((await deliver(adminA, urlA, "issues", issueB, secretA)).status()).toBe(202);
+    // 環境変数の受け口にも、環境変数の secret で署名できるだけでは、表の接続のワークスペースは動かない
+    expect((await deliver(adminA, "/api/github/webhook", "issues", issueB, ENV_SECRET)).status()).toBe(202);
+    const issueA = JSON.stringify({ action: "opened", issue: { number: 77 }, repository: { id: repoA.id, full_name: "acme/conn-widgets" }, sender: { login: "someone" } });
+    expect((await deliver(adminA, "/api/github/webhook", "issues", issueA, ENV_SECRET)).status()).toBe(202);
+    await new Promise((resolve) => setTimeout(resolve, 2000));
+    expect(fetchedB()).toBe(0);
+    expect(githubMock.requests.some((item) => item.method === "GET" && item.path === "/repos/acme/conn-widgets/issues/77")).toBe(false);
+    expect((await bootstrap(adminA, wsA)).issues.some((issue) => issue.title === "B の Issue")).toBe(false);
+
+    // B 自身の受け口なら、B のトークンで取り込まれる
+    expect((await deliver(adminB, urlB, "issues", issueB, secretB)).status()).toBe(202);
+    await expect.poll(fetchedB, { timeout: 15_000 }).toBeGreaterThan(0);
+    await expect.poll(async () => (await bootstrap(adminB, wsB)).issues.some((issue) => issue.title === "B の Issue"), { timeout: 15_000 }).toBe(true);
+    expect(githubMock.requests.filter((item) => item.path === "/repos/acme/conn-other/issues/1").every((item) => item.token === B1)).toBe(true);
+    expect((await bootstrap(adminA, wsA)).issues.some((issue) => issue.title === "B の Issue")).toBe(false);
+  });
+
+  test("repo_update の監査には変わった列だけが入り、同じ値なら残らない", async () => {
+    const data = await bootstrap(adminA, wsA);
+    const repo = data.githubRepos.find((item) => item.teamId === teamA)!;
+    const states = data.states.filter((state) => state.teamId === teamA);
+    const other = states.find((state) => state.id !== repo.prDraftStateId && state.id !== repo.prOpenStateId && state.id !== repo.prMergedStateId)!;
+    const patch = (body: Record<string, unknown>) => adminA.request.patch(`/api/github/repos/${teamA}`, { params: { ws: wsA }, headers: CLIENT, data: body });
+    const updates = () => auditEntries(adminA, wsA, "github.repo_update");
+
+    expect((await patch({ prDraftStateId: other.id })).status()).toBe(200);
+    let entries = await updates();
+    expect(entries).toHaveLength(1);
+    expect(JSON.parse(entries[0].data)).toEqual({ repo: "acme/conn-widgets", prDraftStateId: { from: repo.prDraftStateId, to: other.id } });
+
+    // 同じ値、渡さない列だけなら、監査を残さない
+    expect((await patch({ prDraftStateId: other.id })).status()).toBe(200);
+    expect((await patch({})).status()).toBe(200);
+    expect(await updates()).toHaveLength(1);
+
+    // 一部だけ変える。変わらない列（draft）は入らず、null への変更は to が null
+    expect((await patch({ prDraftStateId: other.id, prOpenStateId: null, prMergedStateId: repo.prMergedStateId })).status()).toBe(200);
+    entries = await updates();
+    expect(entries).toHaveLength(2);
+    expect(JSON.parse(entries[0].data)).toEqual({ repo: "acme/conn-widgets", prOpenStateId: { from: repo.prOpenStateId, to: null } });
+    const after = (await bootstrap(adminA, wsA)).githubRepos.find((item) => item.teamId === teamA)!;
+    expect(after).toMatchObject({ prDraftStateId: other.id, prOpenStateId: null, prMergedStateId: repo.prMergedStateId });
+  });
+
+  test("期限を過ぎた接続は expired になり、監査は 1 件だけで、同期は止まる。差し替えで戻る", async () => {
+    const expiresAt = Date.now() + 1500;
+    const put = await adminB.request.put("/api/github/connection", { params: { ws: wsB }, headers: CLIENT, data: { token: B2, owner: "octo-user", expiresAt } });
+    expect(put.status(), await put.text()).toBe(200);
+    // まだ期限前
+    const early = await adminB.request.post("/api/dev/github/expire-credentials", { headers: CLIENT });
+    expect(await early.json()).toEqual({ expired: 0 });
+    await new Promise((resolve) => setTimeout(resolve, 2000));
+    const run = await adminB.request.post("/api/dev/github/expire-credentials", { headers: CLIENT });
+    expect(await run.json()).toEqual({ expired: 1 });
+    expect(await getConnection(adminB, wsB)).toMatchObject({ status: "expired", expiresAt, tokenLast4: "5555" });
+    const again = await adminB.request.post("/api/dev/github/expire-credentials", { headers: CLIENT });
+    expect(await again.json()).toEqual({ expired: 0 });
+    const entries = await auditEntries(adminB, wsB, "github.token_expired");
+    expect(entries).toHaveLength(1);
+    expect(entries[0].actor_id).toBeNull();
+    const status = (await (await adminB.request.get("/api/github/status", { params: { ws: wsB } })).json()) as GitHubStatus;
+    expect(status.enabled).toBe(true);
+    expect(status.error).toContain("期限");
+    expect((await bootstrap(adminB, wsB)).githubRepos).toHaveLength(1);
+
+    await createIssue(adminB, wsB, teamB, "期限切れのあいだの課題");
+    await new Promise((resolve) => setTimeout(resolve, 2500));
+    expect(githubMock.issues.some((issue) => issue.title === "期限切れのあいだの課題")).toBe(false);
+
+    const renewed = await adminB.request.put("/api/github/connection", { params: { ws: wsB }, headers: CLIENT, data: { token: B1, owner: "octo-user", expiresAt: null } });
+    expect(renewed.status(), await renewed.text()).toBe(200);
+    expect(await getConnection(adminB, wsB)).toMatchObject({ status: "active", expiresAt: null });
+    await waitMockIssue("acme/conn-other", "期限切れのあいだの課題");
+  });
+
+  test("接続を外すと disconnect が残り、紐づけは残って同期だけが止まり、Webhook は受け付けない", async () => {
+    const connection = await getConnection(adminA, wsA);
+    const del = await adminA.request.delete("/api/github/connection", { params: { ws: wsA }, headers: CLIENT });
+    expect(del.status(), await del.text()).toBe(200);
+    expect(await getConnection(adminA, wsA)).toMatchObject({ source: null, status: null, login: null, tokenLast4: null });
+    const entries = await auditEntries(adminA, wsA, "github.disconnect");
+    expect(entries).toHaveLength(1);
+    expect(JSON.parse(entries[0].data)).toEqual({ login: "sen-bot", owner: "acme" });
+    expectNoTokens(JSON.stringify(entries));
+    // 二重に外すと 404（監査は増えない）
+    expect((await adminA.request.delete("/api/github/connection", { params: { ws: wsA }, headers: CLIENT })).status()).toBe(404);
+    expect(await auditEntries(adminA, wsA, "github.disconnect")).toHaveLength(1);
+
+    // 設定が無いあいだは、連携のデータは出ない（行は残っている）。GitHub 側の hook も消さない
+    expect((await bootstrap(adminA, wsA)).githubRepos).toHaveLength(0);
+    expect(githubMock.hooks.filter((hook) => hook.fullName === "acme/conn-widgets")).toHaveLength(1);
+    const ping = JSON.stringify({ zen: "x" });
+    expect((await deliver(adminA, `/api/github/webhook/${idA}`, "ping", ping, connection.webhookSecret!)).status()).toBe(401);
+    const status = (await (await adminA.request.get("/api/github/status", { params: { ws: wsA } })).json()) as GitHubStatus;
+    expect(status.enabled).toBe(false);
+
+    // 接続の無いあいだ、課題を作っても GitHub へ要求しない
+    const before = githubMock.requests.length;
+    await createIssue(adminA, wsA, teamA, "接続が無いあいだの課題");
+    await new Promise((resolve) => setTimeout(resolve, 2000));
+    expect(githubMock.requests.length).toBe(before);
+
+    // 登録し直すと、残っていた紐づけがそのまま見える。接続のやり直しは connect として残る
+    const again = await adminA.request.put("/api/github/connection", { params: { ws: wsA }, headers: CLIENT, data: { token: A3, owner: "acme", expiresAt: null } });
+    expect(again.status(), await again.text()).toBe(200);
+    const data = await bootstrap(adminA, wsA);
+    expect(data.githubRepos).toHaveLength(1);
+    expect(data.githubLinks.length).toBeGreaterThan(0);
+    expect(await auditEntries(adminA, wsA, "github.connect")).toHaveLength(2);
+    expect(((await again.json()) as GitHubConnection).webhookSecret).not.toBe(connection.webhookSecret);
+  });
+});
+
+async function adminWithWorkspace(browser: Browser, contexts: BrowserContext[], name: string): Promise<{ page: Page; ws: string }> {
+  const context = await browser.newContext();
+  contexts.push(context);
+  const page = await context.newPage();
+  await devSignIn(page, { name });
+  const created = await page.request.post("/api/workspaces", { headers: CLIENT, data: { name: `${name} ${Date.now()}` } });
+  expect(created.ok(), await created.text()).toBeTruthy();
+  const { workspaceKey: ws } = (await created.json()) as { workspaceKey: string };
+  return { page, ws };
+}
+
+async function getConnection(page: Page, ws: string): Promise<GitHubConnection> {
+  const res = await page.request.get("/api/github/connection", { params: { ws } });
+  expect(res.ok(), await res.text()).toBeTruthy();
+  return (await res.json()) as GitHubConnection;
+}
+
+async function bootstrap(page: Page, ws: string): Promise<BootstrapPayload> {
+  const res = await page.request.get("/api/bootstrap", { params: { ws } });
+  expect(res.ok(), await res.text()).toBeTruthy();
+  return (await res.json()) as BootstrapPayload;
+}
+
+async function auditEntries(page: Page, ws: string, action?: AuditAction): Promise<AuditEntry[]> {
+  const res = await page.request.get("/api/dev/audit-logs", { params: { ws, ...(action ? { action } : {}), limit: "200" } });
+  expect(res.ok(), await res.text()).toBeTruthy();
+  return ((await res.json()) as { entries: AuditEntry[] }).entries;
+}
+
+async function auditActions(page: Page, ws: string): Promise<AuditAction[]> {
+  return (await auditEntries(page, ws)).map((entry) => entry.action);
+}
+
+async function createIssue(page: Page, ws: string, teamId: string, title: string): Promise<void> {
+  const res = await page.request.post("/api/mutate", {
+    params: { ws },
+    headers: CLIENT,
+    data: { ops: [{ clientId: randomUUID(), mutation: { type: "issue.create", args: { id: randomUUID(), teamId, title, description: "本文" } } }] },
+  });
+  const text = await res.text();
+  expect(res.ok(), text).toBeTruthy();
+  expect((JSON.parse(text) as { results: { ok: boolean }[] }).results[0]?.ok, text).toBe(true);
+}
+
+async function waitMockIssue(fullName: string, title: string) {
+  await expect
+    .poll(() => githubMock.issues.some((issue) => issue.fullName === fullName && issue.title === title), { timeout: 20_000 })
+    .toBe(true);
+  return githubMock.issues.find((issue) => issue.fullName === fullName && issue.title === title)!;
+}
+
+async function deliver(page: Page, url: string, event: string, body: string, secret: string | null) {
+  const headers: Record<string, string> = {
+    "content-type": "application/json",
+    "x-github-event": event,
+    "x-github-delivery": randomUUID(),
+  };
+  if (secret !== null) headers["x-hub-signature-256"] = await githubSignature(secret, body);
+  return page.request.post(url, { headers, data: body });
+}
+
+function expectNoTokens(text: string) {
+  for (const token of ALL_TOKENS) expect(text).not.toContain(token);
+}

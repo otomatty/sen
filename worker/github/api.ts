@@ -1,6 +1,6 @@
 // GitHub REST API。fetch だけを使う。トークンはログにもエラー文言にも出さない。
 
-import type { GitHubConfig } from "./config";
+import type { GitHubAuth } from "./config";
 
 const API_VERSION = "2022-11-28";
 
@@ -17,6 +17,10 @@ export class GitHubError extends Error {
 }
 
 export interface GhUser {
+  login: string;
+}
+
+export interface GhAccount {
   login: string;
 }
 
@@ -71,20 +75,30 @@ export interface GhIssueWrite {
   assignees?: string[];
 }
 
-export function getUser(cfg: GitHubConfig): Promise<GhUser> {
+export function getUser(cfg: GitHubAuth): Promise<GhUser> {
   return request(cfg, "GET", "/user");
 }
 
-export function getRepo(cfg: GitHubConfig, owner: string, repo: string): Promise<GhRepo> {
+/** 連携先の Organization。見えなければ 404 */
+export function getOrg(cfg: GitHubAuth, owner: string): Promise<GhAccount> {
+  return request(cfg, "GET", `/orgs/${encodeURIComponent(owner)}`);
+}
+
+/** 連携先がユーザーのとき。見えなければ 404 */
+export function getAccount(cfg: GitHubAuth, owner: string): Promise<GhAccount> {
+  return request(cfg, "GET", `/users/${encodeURIComponent(owner)}`);
+}
+
+export function getRepo(cfg: GitHubAuth, owner: string, repo: string): Promise<GhRepo> {
   return request(cfg, "GET", `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`);
 }
 
-export function listLabels(cfg: GitHubConfig, owner: string, repo: string): Promise<GhLabel[]> {
+export function listLabels(cfg: GitHubAuth, owner: string, repo: string): Promise<GhLabel[]> {
   return paginateAll(cfg, `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/labels`);
 }
 
 export function createHook(
-  cfg: GitHubConfig,
+  cfg: GitHubAuth,
   owner: string,
   repo: string,
   hook: { url: string; secret: string; events: string[] },
@@ -102,46 +116,46 @@ export function createHook(
   });
 }
 
-export function deleteHook(cfg: GitHubConfig, owner: string, repo: string, hookId: number): Promise<void> {
+export function deleteHook(cfg: GitHubAuth, owner: string, repo: string, hookId: number): Promise<void> {
   return request(cfg, "DELETE", `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/hooks/${hookId}`);
 }
 
-export function getIssue(cfg: GitHubConfig, owner: string, repo: string, number: number): Promise<GhIssue> {
+export function getIssue(cfg: GitHubAuth, owner: string, repo: string, number: number): Promise<GhIssue> {
   return request(cfg, "GET", `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/issues/${number}`);
 }
 
-export function createIssue(cfg: GitHubConfig, owner: string, repo: string, issue: GhIssueWrite): Promise<GhIssue> {
+export function createIssue(cfg: GitHubAuth, owner: string, repo: string, issue: GhIssueWrite): Promise<GhIssue> {
   return request(cfg, "POST", `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/issues`, issue);
 }
 
-export function updateIssue(cfg: GitHubConfig, owner: string, repo: string, number: number, patch: GhIssueWrite): Promise<GhIssue> {
+export function updateIssue(cfg: GitHubAuth, owner: string, repo: string, number: number, patch: GhIssueWrite): Promise<GhIssue> {
   return request(cfg, "PATCH", `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/issues/${number}`, patch);
 }
 
 /** 更新が古い順。30 ページ（3,000 件）で打ち切ったときは truncated */
-export function listIssues(cfg: GitHubConfig, owner: string, repo: string, since: string): Promise<Page<GhIssue>> {
+export function listIssues(cfg: GitHubAuth, owner: string, repo: string, since: string): Promise<Page<GhIssue>> {
   const q = `state=all&sort=updated&direction=asc&since=${encodeURIComponent(since)}`;
   return paginate(cfg, `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/issues?${q}`);
 }
 
 /** トークンの持ち主が作った Issue。since 以降をページごと */
-export function listIssuesByCreator(cfg: GitHubConfig, owner: string, repo: string, since: string, creator: string): Promise<GhIssue[]> {
+export function listIssuesByCreator(cfg: GitHubAuth, owner: string, repo: string, since: string, creator: string): Promise<GhIssue[]> {
   const q = `state=all&since=${encodeURIComponent(since)}&creator=${encodeURIComponent(creator)}`;
   return paginateAll(cfg, `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/issues?${q}`);
 }
 
-export function createComment(cfg: GitHubConfig, owner: string, repo: string, number: number, body: string): Promise<GhComment> {
+export function createComment(cfg: GitHubAuth, owner: string, repo: string, number: number, body: string): Promise<GhComment> {
   return request(cfg, "POST", `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/issues/${number}/comments`, { body });
 }
 
 /** 更新が古い順。30 ページ（3,000 件）で打ち切ったときは truncated */
-export function listComments(cfg: GitHubConfig, owner: string, repo: string, since: string): Promise<Page<GhComment>> {
+export function listComments(cfg: GitHubAuth, owner: string, repo: string, since: string): Promise<Page<GhComment>> {
   const q = `sort=updated&direction=asc&since=${encodeURIComponent(since)}`;
   return paginate(cfg, `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/issues/comments?${q}`);
 }
 
 /** 1 つの Issue のコメント。since 以降をページごと */
-export function listIssueComments(cfg: GitHubConfig, owner: string, repo: string, number: number, since: string): Promise<GhComment[]> {
+export function listIssueComments(cfg: GitHubAuth, owner: string, repo: string, number: number, since: string): Promise<GhComment[]> {
   return paginateAll(
     cfg,
     `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/issues/${number}/comments?since=${encodeURIComponent(since)}`,
@@ -152,7 +166,7 @@ export function listIssueComments(cfg: GitHubConfig, owner: string, repo: string
  *  その 30 ページ目も 100 件あったときは nextPage が次のページ。最後まで読めたら null。
  */
 export async function listIssueCommentsFrom(
-  cfg: GitHubConfig,
+  cfg: GitHubAuth,
   owner: string,
   repo: string,
   number: number,
@@ -171,7 +185,7 @@ export async function listIssueCommentsFrom(
   return { items, nextPage: startPage + 30 };
 }
 
-export function getPull(cfg: GitHubConfig, owner: string, repo: string, number: number): Promise<GhPull> {
+export function getPull(cfg: GitHubAuth, owner: string, repo: string, number: number): Promise<GhPull> {
   return request(cfg, "GET", `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/pulls/${number}`);
 }
 
@@ -192,7 +206,7 @@ export interface GhPull {
 /** 更新が新しい順。since より前の行に達したら、そこから先は取りに行かない。
  *  打ち切った古い側は、Issue の一覧の続きから読む仕組みで拾う。
  */
-export async function listPullsSince(cfg: GitHubConfig, owner: string, repo: string, sinceIso: string): Promise<GhPull[]> {
+export async function listPullsSince(cfg: GitHubAuth, owner: string, repo: string, sinceIso: string): Promise<GhPull[]> {
   const since = Date.parse(sinceIso);
   const base = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/pulls?state=all&sort=updated&direction=desc`;
   const out: GhPull[] = [];
@@ -220,11 +234,11 @@ export interface Page<T> {
   truncated: boolean;
 }
 
-async function paginateAll<T>(cfg: GitHubConfig, path: string): Promise<T[]> {
+async function paginateAll<T>(cfg: GitHubAuth, path: string): Promise<T[]> {
   return (await paginate<T>(cfg, path)).items;
 }
 
-async function paginate<T>(cfg: GitHubConfig, path: string): Promise<Page<T>> {
+async function paginate<T>(cfg: GitHubAuth, path: string): Promise<Page<T>> {
   const items: T[] = [];
   for (let page = 1; page <= 30; page++) {
     const sep = path.includes("?") ? "&" : "?";
@@ -236,7 +250,7 @@ async function paginate<T>(cfg: GitHubConfig, path: string): Promise<Page<T>> {
   return { items, truncated: true };
 }
 
-async function request<T>(cfg: GitHubConfig, method: string, path: string, body?: unknown): Promise<T> {
+async function request<T>(cfg: GitHubAuth, method: string, path: string, body?: unknown): Promise<T> {
   let res: Response;
   try {
     res = await fetch(`${cfg.apiOrigin}${path}`, {
@@ -253,7 +267,12 @@ async function request<T>(cfg: GitHubConfig, method: string, path: string, body?
   } catch {
     throw new GitHubError(0, "GitHub に接続できませんでした");
   }
-  if (!res.ok) throw await toError(res);
+  if (!res.ok) {
+    const error = await toError(res);
+    // 表のトークンが 401 なら、接続を「無効」にする。ここで待たせても、呼び出し側のエラーはそのまま返す
+    if (error.status === 401) await cfg.onUnauthorized?.();
+    throw error;
+  }
   if (res.status === 204) return undefined as T;
   try {
     return (await res.json()) as T;

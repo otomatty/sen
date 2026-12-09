@@ -4,10 +4,13 @@
 import { createRequire } from "node:module";
 import type { Server } from "node:http";
 import { MARKDOWN_MAX_LENGTH } from "../../shared/constants";
+import { runCleanupJob, type CleanupJob } from "../../worker/cleanup-jobs";
 import { ensureMigrated } from "../../worker/db";
 import type { Env, WorkspaceRow } from "../../worker/env";
 import { insertTeam } from "../../worker/mutations";
+import { workspaceDeleteStatements } from "../../worker/workspace-delete";
 import { scheduleGitHubSync } from "../../worker/github/config";
+import { encryptSecret } from "../../worker/github/credentials";
 import { unlinkGitHubRepo } from "../../worker/github/repos";
 import { GitHubSyncRunner } from "../../worker/github/runner";
 import { syncPull } from "../../worker/github/pull-sync";
@@ -1791,7 +1794,117 @@ async function runPullTruncate(): Promise<void> {
   }
 }
 
-const job = process.argv.includes("--reconcile-alarm") ? runReconcileAlarm : process.argv.includes("--pull-truncate") ? runPullTruncate : main;
+/** ワークスペースの削除で、GitHub の hook の後始末を予約し、トークンを平文で残さずに実行する */
+async function runHookCleanup(): Promise<void> {
+  resetGitHubMock();
+  const server: Server = await startGitHubMock();
+  try {
+    const db = await openDb();
+    const key = "c2VuLWUyZS1naXRodWItdG9rZW4ta2V5LTMyYnl0ZXM=";
+    const env = { ...envFor(db), GITHUB_TOKEN_KEY: key } as Env;
+    const plain = "github_pat_cleanup_plaintext_0001";
+    githubMock.validTokens.add(plain);
+    const hookRow = (id: number, fullName: string) => ({
+      id, fullName, url: "https://sen.example/api/github/webhook", events: [], secret: "s", contentType: "json", active: true,
+    });
+    const jobsOf = () => all<CleanupJob>(db, "SELECT * FROM cleanup_jobs WHERE kind = 'github_hook'");
+    const deleteWorkspace = async (ws: string) => {
+      await db.batch(workspaceDeleteStatements(db, ws, { groupId: "group-hook", now: Date.now() }));
+    };
+
+    // 1. 環境変数で動いていたワークスペース：payload は source env と、リポジトリ・hook だけ
+    let seeded = await seed(db);
+    await exec(db, "UPDATE github_repos SET hook_id = 5 WHERE workspace_id = ?", seeded.ws);
+    githubMock.hooks.push(hookRow(5, "acme/widgets"));
+    await deleteWorkspace(seeded.ws);
+    let jobs = await jobsOf();
+    check(jobs.length === 1, `H1: 予約が 1 件ではない (${jobs.length})`);
+    check(jobs[0].target === seeded.ws, "H1: target が元のワークスペース ID ではない");
+    const envPayload = JSON.parse(jobs[0].payload) as Record<string, unknown>;
+    check(envPayload.source === "env" && envPayload.fullName === "acme/widgets" && envPayload.hookId === 5, "H1: payload が違う");
+    check(!jobs[0].payload.includes(GITHUB_TOKEN) && !("ciphertext" in envPayload), "H1: 環境変数の予約にトークンが入っている");
+    check(!(await q(db, "SELECT workspace_id FROM github_repos WHERE workspace_id = ?", seeded.ws)), "H1: リポジトリの行が残っている");
+    await runCleanupJob(env, jobs[0]);
+    check((await jobsOf()).length === 0, "H1: 成功した予約が残っている");
+    check(githubMock.hooks.length === 0, "H1: 模擬 GitHub の hook が消えていない");
+    const envDelete = githubMock.requests.find((item) => item.method === "DELETE" && item.path === "/repos/acme/widgets/hooks/5");
+    check(envDelete?.token === GITHUB_TOKEN, "H1: 環境変数のトークンで消していない");
+
+    // 2. 表のトークンのワークスペース：暗号化したまま予約し、失敗は残して、やり直しで成功する
+    await exec(db, "DELETE FROM users WHERE id = ?", seeded.user);
+    resetGitHubMock();
+    githubMock.validTokens.add(plain);
+    seeded = await seed(db);
+    const sealedToken = await encryptSecret(env, seeded.ws, plain);
+    const sealedSecret = await encryptSecret(env, seeded.ws, "webhook-secret-plain");
+    await exec(
+      db,
+      `INSERT INTO github_credentials (workspace_id, token_ciphertext, token_iv, key_version, token_last4, github_login, owner, status,
+         webhook_secret_ciphertext, webhook_secret_iv, created_by, created_at, updated_at)
+       VALUES (?, ?, ?, 1, '0001', 'sen-bot', 'acme', 'active', ?, ?, ?, 1, 1)`,
+      seeded.ws, sealedToken.ciphertext, sealedToken.iv, sealedSecret.ciphertext, sealedSecret.iv, seeded.user,
+    );
+    await exec(db, "UPDATE github_repos SET hook_id = 7 WHERE workspace_id = ?", seeded.ws);
+    githubMock.hooks.push(hookRow(7, "acme/widgets"));
+    await deleteWorkspace(seeded.ws);
+    check(!(await q(db, "SELECT workspace_id FROM github_credentials WHERE workspace_id = ?", seeded.ws)), "H2: 接続の行が残っている");
+    jobs = await jobsOf();
+    check(jobs.length === 1 && jobs[0].target === seeded.ws, "H2: 予約が 1 件ではない");
+    const payload = JSON.parse(jobs[0].payload) as Record<string, unknown>;
+    check(payload.source === "table" && payload.ciphertext === sealedToken.ciphertext && payload.iv === sealedToken.iv, "H2: 暗号文を予約に入れていない");
+    check(!jobs[0].payload.includes(plain) && !jobs[0].payload.includes("webhook-secret-plain"), "H2: 平文のトークンか secret が予約に入っている");
+
+    githubMock.failOnce = { method: "DELETE", suffix: "/hooks/7" };
+    await runCleanupJob(env, jobs[0]);
+    jobs = await jobsOf();
+    check(jobs.length === 1 && jobs[0].attempts === 1 && !!jobs[0].last_error, "H2: 失敗した予約が残っていない");
+    check(!jobs[0].last_error!.includes(plain), "H2: 失敗の文言にトークンが入っている");
+    check(githubMock.hooks.length === 1, "H2: 失敗したのに hook が消えている");
+    await exec(db, "UPDATE cleanup_jobs SET next_at = 0 WHERE kind = 'github_hook'");
+    jobs = await jobsOf();
+    await runCleanupJob(env, jobs[0]);
+    check((await jobsOf()).length === 0, "H2: やり直しが成功していない");
+    check(githubMock.hooks.length === 0, "H2: やり直しで hook が消えていない");
+    const tableDelete = githubMock.requests.filter((item) => item.method === "DELETE" && item.path === "/repos/acme/widgets/hooks/7");
+    check(tableDelete.length === 2 && tableDelete.every((item) => item.token === plain), "H2: 表のトークンで消していない");
+
+    // 3. GitHub 側にもう無い（404）は成功とみなす
+    await exec(
+      db,
+      "INSERT INTO cleanup_jobs (id, kind, target, payload, group_id, next_at, created_at) VALUES ('gone', 'github_hook', 'ws-gone', ?, 'g', 0, 0)",
+      JSON.stringify({ source: "env", urlKey: "retry", fullName: "acme/gone", hookId: 9 }),
+    );
+    jobs = await jobsOf();
+    await runCleanupJob(env, jobs[0]);
+    check((await jobsOf()).length === 0, "H3: 404 を成功とみなしていない");
+
+    // 4. 鍵が無いと復号できず、予約は残る（平文は予約にも文言にも出ない）
+    await exec(
+      db,
+      "INSERT INTO cleanup_jobs (id, kind, target, payload, group_id, next_at, created_at) VALUES ('nokey', 'github_hook', ?, ?, 'g', 0, 0)",
+      seeded.ws,
+      JSON.stringify({ source: "table", fullName: "acme/widgets", hookId: 7, ciphertext: sealedToken.ciphertext, iv: sealedToken.iv }),
+    );
+    jobs = await jobsOf();
+    await runCleanupJob({ ...env, GITHUB_TOKEN_KEY: undefined } as Env, jobs[0]);
+    jobs = await jobsOf();
+    check(jobs.length === 1 && jobs[0].attempts === 1, "H4: 鍵が無いのに予約が残っていない");
+  } finally {
+    await new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
+  }
+}
+
+async function all<T>(db: D1Database, sql: string, ...params: unknown[]): Promise<T[]> {
+  return (await db.prepare(sql).bind(...params).all<T>()).results ?? [];
+}
+
+const job = process.argv.includes("--reconcile-alarm")
+  ? runReconcileAlarm
+  : process.argv.includes("--pull-truncate")
+    ? runPullTruncate
+    : process.argv.includes("--hook-cleanup")
+      ? runHookCleanup
+      : main;
 job().catch((e) => {
   console.error(e instanceof Error ? e.stack ?? e.message : e);
   process.exit(1);

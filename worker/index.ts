@@ -7,6 +7,7 @@ import { all, ensureMigrated, run } from "./db";
 import type { Env } from "./env";
 import { handleWellKnown } from "./oauth/metadata";
 import { cleanupOAuth } from "./oauth/grants";
+import { expireGitHubCredentials } from "./github/connection";
 import { requestGitHubReconcile } from "./github/issues";
 import { GitHubSyncRunner } from "./github/runner";
 import { GoogleChatRunner } from "./google-chat/runner";
@@ -76,6 +77,12 @@ export default {
       await run(env.DB, "DELETE FROM github_deliveries WHERE received_at < ?", Date.now() - 7 * 86_400_000);
     } catch (e) {
       console.error("github delivery cleanup failed", e instanceof Error ? e.name : "error");
+    }
+    // 管理者が入れた期限を過ぎた GitHub のトークンを、期限切れにする。突き合わせの前に行い、期限切れの接続には頼まない
+    try {
+      await expireGitHubCredentials(env);
+    } catch (e) {
+      console.error("github credential expiry failed", e instanceof Error ? e.name : "error");
     }
     try {
       await requestGitHubReconcile(env);

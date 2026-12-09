@@ -37,6 +37,11 @@ export interface Env {
   GITHUB_TOKEN?: string;
   /** Webhook の secret。画面・ログ・同期ログには出さない */
   GITHUB_WEBHOOK_SECRET?: string;
+  /**
+   * ワークスペースごとの GitHub トークンと Webhook の secret を D1 に暗号化して置くための鍵。base64 の 32 バイト
+   * （`openssl rand -base64 32`、`wrangler secret put GITHUB_TOKEN_KEY`）。無ければ、画面からの接続の登録は 503 になる。ログや応答には出さない
+   */
+  GITHUB_TOKEN_KEY?: string;
   /** Sen の変更を GitHub に送るまでの待ち時間（ミリ秒）。省略時は 3000 */
   GITHUB_SYNC_DELAY_MS?: string;
   /**

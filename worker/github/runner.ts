@@ -4,7 +4,7 @@
 
 import type { Env } from "../env";
 import { GitHubError, getUser, type GhLabel } from "./api";
-import { githubConfig } from "./config";
+import { githubSyncDelayMs, loadGitHubConfigForWorkspace, type GitHubConfig } from "./config";
 import type { GitHubCommentEvent, GitHubIncoming, GitHubPullEvent } from "./events";
 
 /** 1 回目の失敗のあと 30 秒、その次は 2 分・10 分・1 時間・6 時間。それでも失敗したら諦める */
@@ -111,9 +111,13 @@ export class GitHubSyncRunner {
   async handle(request: Request): Promise<Response | null> {
     const path = new URL(request.url).pathname;
     if (!path.startsWith("/github/")) return null;
-    if (path === "/github/status" && request.method === "GET") {
-      return Response.json(await this.refreshUser());
+    if (path === "/github/status" && (request.method === "GET" || request.method === "POST")) {
+      const body = request.method === "POST" ? await readJson<{ workspaceId?: unknown }>(request) : {};
+      const workspaceId = typeof body.workspaceId === "string" ? body.workspaceId : "";
+      if (workspaceId) await this.rememberWorkspace(workspaceId);
+      return Response.json(await this.refreshUser(workspaceId || (await this.loadMeta()).workspaceId));
     }
+    if (path === "/github/resume" && request.method === "POST") return this.handleResume(request);
     if (path === "/github/note" && request.method === "POST") {
       const body = await readJson<{ error?: unknown; rateLimitReset?: unknown }>(request);
       await this.note(body);
@@ -156,8 +160,8 @@ export class GitHubSyncRunner {
     const workspaceId = typeof body.workspaceId === "string" ? body.workspaceId : "";
     if (!workspaceId) return;
     await this.rememberWorkspace(workspaceId);
-    const cfg = githubConfig(this.env);
-    const when = Date.now() + (cfg?.delayMs ?? 3_000);
+    const cfg = await this.loadConfig(workspaceId);
+    const when = Date.now() + (cfg?.delayMs ?? githubSyncDelayMs(this.env));
     for (const id of stringList(body.issues)) await this.putItem(`gh:dirty:issue:${id}`, when);
     for (const id of stringList(body.comments)) await this.putItem(`gh:dirty:comment:${id}`, when);
     await this.recomputeNext();
@@ -197,13 +201,15 @@ export class GitHubSyncRunner {
     await this.recomputeNext();
   }
 
-  private async refreshUser(): Promise<{ login: string | null; error: string | null }> {
+  private async refreshUser(workspaceId: string | null): Promise<{ login: string | null; error: string | null }> {
     const meta = await this.loadMeta();
     if (meta.userCheckedAt != null && Date.now() - meta.userCheckedAt < USER_CACHE_MS) {
       return { login: meta.login, error: meta.error };
     }
-    const cfg = githubConfig(this.env);
+    const cfg = workspaceId ? await this.loadConfig(workspaceId) : null;
     if (!cfg) return { login: null, error: null };
+    // 無効・期限切れのあいだは GitHub に問い合わせない。説明は、呼び出し側が接続の状態から作る
+    if (cfg.status !== "active") return { login: null, error: null };
     try {
       const user = await getUser(cfg);
       const login = typeof user.login === "string" && user.login ? user.login : null;
@@ -250,12 +256,14 @@ export class GitHubSyncRunner {
       if (current.rateLimitReset != null && current.rateLimitReset > Date.now() + 1500) break;
       const due = await this.listDue();
       if (!due.length) break;
-      await this.processOne(due[0]);
+      // トークンが無効になったら、残りの印には手を付けない（消さずに残し、差し替えのあとで続きから流す）
+      if (await this.processOne(due[0])) break;
     }
     await this.recomputeNext();
   }
 
-  private async processOne(job: DueJob): Promise<void> {
+  /** 接続が止まったので、これ以上流さないときは true */
+  private async processOne(job: DueJob): Promise<boolean> {
     const kind = kindOf(job.key);
     const meta = await this.loadMeta();
     const workspaceId = meta.workspaceId ?? "";
@@ -266,11 +274,12 @@ export class GitHubSyncRunner {
         await processors[kind](this.processorCtx(workspaceId), { key: job.key, payload: job.item.payload });
       });
       await this.ifCurrent(job, () => this.storage.delete(job.key));
+      return false;
     } catch (e) {
       // 連携が外れたのでやり直さない。sync.ts をここで読むと移行 SQL まで進むため、名前で判別する。
       if (e instanceof Error && e.name === "RepoUnlinked") {
         await this.ifCurrent(job, () => this.storage.delete(job.key));
-        return;
+        return false;
       }
       const gh = e instanceof GitHubError ? e : null;
       const message = gh ? gh.message : "GitHub との同期に失敗しました";
@@ -287,16 +296,19 @@ export class GitHubSyncRunner {
           });
         });
       }
+      // 表のトークンが 401 で無効になったときは、印を残したまま止める（試行回数も増やさない）
+      if (gh?.status === 401 && !(await this.isCurrentTarget(workspaceId))) return true;
       const delay = RETRY_MS[job.item.attempts];
       if (delay === undefined) {
-        if (!(await this.isCurrent(job))) return;
+        if (!(await this.isCurrent(job))) return false;
         await this.giveUp(job, message);
         await this.ifCurrent(job, () => this.storage.delete(job.key));
-        return;
+        return false;
       }
       let nextAt = Date.now() + delay;
       if (gh?.rateLimitReset != null && gh.rateLimitReset > nextAt) nextAt = gh.rateLimitReset;
       await this.ifCurrent(job, () => this.storage.put<QueueItem>(job.key, { ...job.item, attempts: job.item.attempts + 1, nextAt }));
+      return false;
     }
   }
 
@@ -304,8 +316,8 @@ export class GitHubSyncRunner {
     const meta = await this.loadMeta();
     const workspaceId = meta.workspaceId;
     if (!workspaceId || !this.env.DB) return;
-    const cfg = githubConfig(this.env);
-    const reason = (cfg && message.includes(cfg.token) ? "GitHub との同期に失敗しました" : message).slice(0, 500);
+    const cfg = await this.loadConfig(workspaceId);
+    const reason = (cfg && cfg.token && message.includes(cfg.token) ? "GitHub との同期に失敗しました" : message).slice(0, 500);
     try {
       const { ensureMigrated, first } = await import("../db");
       const { notifyRealtime, writeChanges } = await import("../sync");
@@ -355,16 +367,38 @@ export class GitHubSyncRunner {
   }
 
   /**
-   * gh:meta のワークスペースが、今の GITHUB_WORKSPACE か。
-   * 設定が無い、行が無い、url_key が違う、なら対象ではない。読み込みは 1 回。
+   * gh:meta のワークスペースの連携が、今も有効か（接続があって status が active、または環境変数の対象）。
+   * 設定が無い、行が無い、無効・期限切れ、なら対象ではない。毎回読み直し、トークンはここに置かない。
    * DB が無いときはワークスペースを読めない。順番待ちの仕組みだけのテストは、ここで止めない。
    */
   private async isCurrentTarget(workspaceId: string | null): Promise<boolean> {
     if (!this.env.DB) return true;
-    const cfg = githubConfig(this.env);
-    if (!cfg || !workspaceId) return false;
-    const row = await this.env.DB.prepare("SELECT url_key FROM workspaces WHERE id = ?").bind(workspaceId).first<{ url_key: string }>();
-    return row?.url_key === cfg.workspaceKey;
+    if (!workspaceId) return false;
+    const cfg = await this.loadConfig(workspaceId);
+    return cfg !== null && cfg.status === "active";
+  }
+
+  private async loadConfig(workspaceId: string): Promise<GitHubConfig | null> {
+    try {
+      return await loadGitHubConfigForWorkspace(this.env, workspaceId);
+    } catch (e) {
+      console.error("github config failed", e instanceof Error ? e.name : "error");
+      return null;
+    }
+  }
+
+  /** トークンの差し替えのあと。無効・期限切れで止まっていた順番待ちを、続きから流す */
+  private async handleResume(request: Request): Promise<Response> {
+    const body = await readJson<{ workspaceId?: unknown }>(request);
+    const workspaceId = typeof body.workspaceId === "string" ? body.workspaceId : "";
+    if (!workspaceId) return Response.json({ error: "ワークスペースがありません" }, { status: 400 });
+    await this.rememberWorkspace(workspaceId);
+    await this.lock(async () => {
+      const meta = await this.loadMeta();
+      await this.saveMeta({ ...meta, error: null, rateLimitReset: null, userCheckedAt: null });
+    });
+    await this.recomputeNext();
+    return Response.json({ ok: true });
   }
 
   private async rememberWorkspace(workspaceId: string): Promise<void> {

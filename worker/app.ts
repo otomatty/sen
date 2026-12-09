@@ -65,7 +65,8 @@ import {
 } from "./invitations";
 import { serveFile, uploadFile } from "./files";
 import { loadStartedOn } from "./progress";
-import { scheduleGitHubSync, isGitHubTarget } from "./github/config";
+import { scheduleGitHubSync, loadGitHubConfig } from "./github/config";
+import { expireGitHubCredentials, readGitHubConnection, removeGitHubConnection, saveGitHubConnection } from "./github/connection";
 import { handleGitHubWebhook } from "./github/webhook";
 import { requestGitHubIssueOp, requestWorkspaceGitHubReconcile } from "./github/issues";
 import { linkGitHubRepo, readGitHubStatus, unlinkGitHubRepo, updateGitHubRepo } from "./github/repos";
@@ -279,7 +280,7 @@ async function deleteAccount(c: Context<AppEnv>) {
       ...userRefDeleteStatements(db, userId, now),
       stmt(db, "DELETE FROM sync_log WHERE entity = 'user' AND entity_id = ?", userId),
       ...deletedWorkspaces.flatMap(({ id, name, urlKey }) => [
-        ...workspaceDeleteStatements(db, id),
+        ...workspaceDeleteStatements(db, id, { groupId, now }),
         auditStatement(db, {
           ...auditContext, workspaceId: id, action: "workspace.delete", data: { name, urlKey, reason: "account_deleted" },
         }),
@@ -302,7 +303,7 @@ async function deleteAccount(c: Context<AppEnv>) {
   try {
     const jobs = await all<CleanupJob>(db, "SELECT * FROM cleanup_jobs WHERE group_id = ? AND next_at <= ?", groupId, Date.now());
     for (const job of jobs) {
-      if (job.kind === "r2_workspace") c.executionCtx.waitUntil(runCleanupJob(c.env, job));
+      if (job.kind === "r2_workspace" || job.kind === "github_hook") c.executionCtx.waitUntil(runCleanupJob(c.env, job));
     }
     await Promise.all(jobs.filter(({ kind }) => kind === "sync").map((job) => runCleanupJob(c.env, job)));
   } catch (e) {
@@ -332,8 +333,9 @@ export function createApp() {
     const preflight = applyOAuthCors(c);
     if (preflight) return preflight;
     await ensureMigrated(c.env.DB);
-    // /api/github/webhook は GitHub からの POST。セッションも x-sen-client も無い。
-    const csrfExempt = ["/api/mcp", "/api/github/webhook", "/api/oauth/token", "/api/oauth/register", "/api/oauth/revoke"].includes(c.req.path);
+    // /api/github/webhook と /api/github/webhook/:workspaceId は GitHub からの POST。セッションも x-sen-client も無い。
+    const csrfExempt = ["/api/mcp", "/api/github/webhook", "/api/oauth/token", "/api/oauth/register", "/api/oauth/revoke"].includes(c.req.path) ||
+      c.req.path.startsWith("/api/github/webhook/");
     if (!csrfExempt && c.req.method !== "GET" && c.req.method !== "HEAD" && c.req.header("x-sen-client") !== "1") {
       return err(c, "不正なリクエストです", 403);
     }
@@ -557,7 +559,8 @@ export function createApp() {
     const user = c.get("user");
     // 先に syncId を取ってから読む（読んでいる間の変更は次の差分取得で拾える）
     const lastSyncId = await getLastSyncId(db, ws.id);
-    const githubOn = isGitHubTarget(c.env, ws.url_key);
+    // 連携の設定があれば、トークンが無効や期限切れのあいだも、紐づけは見せる
+    const githubOn = (await loadGitHubConfig(c.env, ws)) !== null;
     const [users, teams, states, labels, projects, cycles, issues, notifications, workspaces, githubRepos, githubLinks, githubPulls] = await Promise.all([
       all<never>(db, "SELECT u.*, m.role FROM users u JOIN members m ON m.user_id = u.id WHERE m.workspace_id = ? ORDER BY m.created_at", ws.id),
       all<never>(db, "SELECT * FROM teams WHERE workspace_id = ? ORDER BY created_at", ws.id),
@@ -718,10 +721,26 @@ export function createApp() {
 
   // ---------------- GitHub 連携 ----------------
   app.post("/github/webhook", (c) => handleGitHubWebhook(c.req.raw, c.env));
+  app.post("/github/webhook/:workspaceId", (c) => handleGitHubWebhook(c.req.raw, c.env, c.req.param("workspaceId")));
   app.route("/google-chat", googleChatSettings(requireUser, requireWorkspace));
 
   app.get("/github/status", requireUser, requireWorkspace, async (c) => {
     return c.json(await readGitHubStatus(c.env, c.get("workspace"), publicOrigin(c)));
+  });
+
+  // ワークスペースごとの接続（sen-bot の fine-grained PAT）。管理者だけ。トークン本体は返さない
+  app.get("/github/connection", requireUser, requireWorkspace, async (c) => {
+    return c.json(await readGitHubConnection(c.env, c.get("workspace"), c.get("role"), publicOrigin(c)));
+  });
+
+  app.put("/github/connection", requireUser, requireWorkspace, async (c) => {
+    const body = await readJson<{ token?: unknown; owner?: unknown; expiresAt?: unknown }>(c);
+    return c.json(await saveGitHubConnection(c.env, c.get("workspace"), c.get("user").id, c.get("role"), publicOrigin(c), body, requestIp(c)));
+  });
+
+  app.delete("/github/connection", requireUser, requireWorkspace, async (c) => {
+    await removeGitHubConnection(c.env, c.get("workspace"), c.get("user").id, c.get("role"), requestIp(c));
+    return c.json({ ok: true });
   });
 
   app.post("/github/repos", requireUser, requireWorkspace, async (c) => {
@@ -805,6 +824,11 @@ export function createApp() {
       return err(c, e instanceof Error ? e.message : "監査ログの絞り込みが不正です");
     }
     return c.json(auditPage(await all<AuditRow>(c.env.DB, sql), limit));
+  });
+
+  // 毎日の cron がする、期限切れの接続の更新を、すぐ実行する
+  app.post("/dev/github/expire-credentials", requireDevTools, requireUser, async (c) => {
+    return c.json({ expired: await expireGitHubCredentials(c.env) });
   });
 
   app.post("/dev/github/reconcile", requireUser, requireWorkspace, async (c) => {

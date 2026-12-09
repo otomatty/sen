@@ -72,6 +72,8 @@ export interface RecordedRequest {
   path: string;
   search: string;
   body: unknown;
+  /** Authorization の Bearer に付いていたトークン。どのワークスペースのトークンで呼んだかを確かめる */
+  token?: string;
 }
 
 export interface OnceRule {
@@ -98,6 +100,10 @@ export interface ForcedResponse {
 
 export const githubMock = {
   login: "sen-bot",
+  /** 受け付けるトークン。接続の登録のテストは、ここへトークンを足し引きして、401 を起こす */
+  validTokens: new Set<string>([GITHUB_TOKEN]),
+  /** GET /orgs/:name と GET /users/:name で見える連携先（小文字） */
+  owners: new Map<string, "org" | "user">([["acme", "org"]]),
   repos: new Map<string, MockRepo>(),
   hooks: [] as MockHook[],
   issues: [] as MockIssue[],
@@ -126,6 +132,8 @@ export const githubMock = {
 
 export function resetGitHubMock() {
   githubMock.login = "sen-bot";
+  githubMock.validTokens = new Set([GITHUB_TOKEN]);
+  githubMock.owners = new Map([["acme", "org"]]);
   githubMock.repos.clear();
   githubMock.hooks = [];
   githubMock.issues = [];
@@ -186,9 +194,10 @@ async function handle(req: IncomingMessage, res: ServerResponse) {
       body = bodyText;
     }
   }
-  githubMock.requests.push({ method: req.method ?? "GET", path: url.pathname, search: url.search, body });
+  const bearer = /^Bearer (.+)$/.exec(req.headers.authorization ?? "")?.[1] ?? "";
+  githubMock.requests.push({ method: req.method ?? "GET", path: url.pathname, search: url.search, body, token: bearer });
 
-  if (req.headers.authorization !== `Bearer ${GITHUB_TOKEN}`) {
+  if (!githubMock.validTokens.has(bearer)) {
     send(401, { message: "Bad credentials" });
     return;
   }
@@ -210,6 +219,14 @@ async function handle(req: IncomingMessage, res: ServerResponse) {
 
   if (req.method === "GET" && url.pathname === "/user") {
     send(200, { login: githubMock.login });
+    return;
+  }
+
+  const ownerMatch = /^\/(orgs|users)\/([^/]+)$/.exec(url.pathname);
+  if (req.method === "GET" && ownerMatch) {
+    const kind = githubMock.owners.get(decodeURIComponent(ownerMatch[2]).toLowerCase());
+    if (kind === (ownerMatch[1] === "orgs" ? "org" : "user")) send(200, { login: decodeURIComponent(ownerMatch[2]) });
+    else send(404, { message: "Not Found" });
     return;
   }
 

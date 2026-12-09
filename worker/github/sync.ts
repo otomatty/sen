@@ -27,7 +27,7 @@ import {
   type GhLabel,
   type GhPull,
 } from "./api";
-import { githubConfig } from "./config";
+import { loadGitHubConfigForWorkspace, type GitHubConfig } from "./config";
 import type { GitHubCommentEvent, GitHubPullEvent } from "./events";
 import { pullLockKeys } from "./pull-sync";
 import { toPullEvent } from "./pulls";
@@ -195,8 +195,10 @@ export async function pushComment(ctx: SyncCtx, commentId: string): Promise<void
   }
   const repo = await repoById(ctx.env.DB, ctx.workspaceId, link.repo_id);
   const parts = repo ? splitFullName(repo.full_name) : null;
-  const cfg = githubConfig(ctx.env);
+  const cfg = await loadGitHubConfigForWorkspace(ctx.env, ctx.workspaceId);
   if (!repo || !parts || !cfg) return;
+  // 処理の途中でトークンが止まったときは、印を捨てずにやり直す
+  if (cfg.status !== "active") throw new Error("GitHub のトークンが使えません");
   const attempt = await readAttempt(ctx.env.DB, "comment", comment.id);
   if (attempt != null) {
     const existing = await findPostedComment(cfg, parts.owner, parts.repo, link.number, comment);
@@ -300,7 +302,7 @@ async function runManualOp(ctx: SyncCtx, op: IssueOp): Promise<void> {
   if (op.prefer !== "sen" && op.prefer !== "github") fail("どちらの内容に合わせるかを指定してください");
   const taken = await linkByNumber(ctx.env.DB, ctx.workspaceId, repo.repo_id, ref.number);
   if (taken) fail("この Issue は、別の課題とすでに紐づいています", 409);
-  const cfg = requireConfig(ctx.env);
+  const cfg = await requireConfig(ctx.env, ctx.workspaceId);
   const parts = splitFullName(repo.full_name);
   if (!parts) fail("リポジトリの名前が不正です");
   let remote: GhIssue;
@@ -409,7 +411,7 @@ export async function scanUpdates(
   },
 ): Promise<void> {
   await ensureMigrated(env.DB);
-  const cfg = githubConfig(env);
+  const cfg = await activeConfig(env, workspaceId);
   if (!cfg) return;
   const repos = await all<RepoRow>(env.DB, "SELECT team_id, repo_id, full_name, linked_by, linked_at FROM github_repos WHERE workspace_id = ?", workspaceId);
   const nowIso = new Date().toISOString();
@@ -543,7 +545,7 @@ async function createFromSen(
   issue: IssueRow,
   opts: { actor?: { user: Me; role: Role }; via?: string | null; force?: boolean; found?: GhIssue },
 ): Promise<void> {
-  const cfg = requireConfig(ctx.env);
+  const cfg = await requireConfig(ctx.env, ctx.workspaceId);
   const parts = splitFullName(repo.full_name);
   if (!parts) return;
   const catalog = await loadLabels(ctx.env.DB, ctx.workspaceId);
@@ -620,7 +622,7 @@ async function importIfNew(
   opts: { senderLogin?: string | null } = {},
 ): Promise<void> {
   if (await importSkipped(ctx.env.DB, repo.repo_id, number)) return;
-  const cfg = requireConfig(ctx.env);
+  const cfg = await requireConfig(ctx.env, ctx.workspaceId);
   const parts = splitFullName(repo.full_name);
   if (!parts) return;
   let remote: GhIssue;
@@ -708,7 +710,7 @@ async function reconcileLinked(
   issue: IssueRow,
   opts: { actor?: { user: Me; role: Role }; via?: string | null; senderLogin?: string | null },
 ): Promise<void> {
-  const cfg = requireConfig(ctx.env);
+  const cfg = await requireConfig(ctx.env, ctx.workspaceId);
   const parts = splitFullName(repo.full_name);
   if (!parts) return;
   let remote: GhIssue;
@@ -862,7 +864,7 @@ async function unlink(
   await deleteLink(ctx, ws, link.issue_id);
 }
 
-async function seededBase(ctx: SyncCtx, cfg: NonNullable<ReturnType<typeof githubConfig>>, repo: RepoRow, issue: IssueRow, remote: GhIssue, prefer: "sen" | "github"): Promise<LinkDraft> {
+async function seededBase(ctx: SyncCtx, cfg: GitHubConfig, repo: RepoRow, issue: IssueRow, remote: GhIssue, prefer: "sen" | "github"): Promise<LinkDraft> {
   const catalog = await loadLabels(ctx.env.DB, ctx.workspaceId);
   const repoLabels = await cachedLabels(ctx, cfg, repo.full_name);
   const common = commonNames(catalog, repoLabels);
@@ -922,7 +924,7 @@ async function writeGitHubActivity(
   await applyGitHubChanges(write);
 }
 
-async function cachedLabels(ctx: SyncCtx, cfg: NonNullable<ReturnType<typeof githubConfig>>, fullName: string): Promise<GhLabel[]> {
+async function cachedLabels(ctx: SyncCtx, cfg: GitHubConfig, fullName: string): Promise<GhLabel[]> {
   const key = fullName.toLowerCase();
   const hit = ctx.labelCache.get(key);
   if (hit) return hit;
@@ -933,9 +935,16 @@ async function cachedLabels(ctx: SyncCtx, cfg: NonNullable<ReturnType<typeof git
   return labels;
 }
 
-function requireConfig(env: Env) {
-  const cfg = githubConfig(env);
+/** 使える設定。接続が無い・無効・期限切れなら null（トークンを使わない） */
+async function activeConfig(env: Env, workspaceId: string): Promise<GitHubConfig | null> {
+  const cfg = await loadGitHubConfigForWorkspace(env, workspaceId);
+  return cfg && cfg.status === "active" ? cfg : null;
+}
+
+async function requireConfig(env: Env, workspaceId: string): Promise<GitHubConfig> {
+  const cfg = await loadGitHubConfigForWorkspace(env, workspaceId);
   if (!cfg) fail("このワークスペースでは GitHub 連携が設定されていません", 404);
+  if (cfg.status !== "active") fail("GitHub のトークンが使えません。設定で新しいトークンを登録してください", 409);
   return cfg;
 }
 
@@ -1357,7 +1366,7 @@ async function importSkipped(db: D1Database, repoId: number, number: number): Pr
  */
 async function importIssueComments(
   ctx: SyncCtx,
-  cfg: NonNullable<ReturnType<typeof githubConfig>>,
+  cfg: GitHubConfig,
   owner: string,
   repoName: string,
   repo: RepoRow,
@@ -1421,7 +1430,7 @@ async function autoCreateSkipped(db: D1Database, issueId: string): Promise<boole
 }
 
 async function findPostedComment(
-  cfg: NonNullable<ReturnType<typeof githubConfig>>,
+  cfg: GitHubConfig,
   owner: string,
   repo: string,
   number: number,
@@ -1440,7 +1449,7 @@ async function findPostedComment(
 /** 応答が失われた Sen からの作成。タイトル・本文・時刻が合い、トークンの持ち主が作った Issue */
 async function findPendingCreate(
   ctx: SyncCtx,
-  cfg: NonNullable<ReturnType<typeof githubConfig>>,
+  cfg: GitHubConfig,
   repo: RepoRow,
   remote: GhIssue,
 ): Promise<IssueRow | null> {
@@ -1503,7 +1512,7 @@ async function keepBodyConflict(
 
 async function findCreatedIssue(
   ctx: SyncCtx,
-  cfg: NonNullable<ReturnType<typeof githubConfig>>,
+  cfg: GitHubConfig,
   owner: string,
   repoName: string,
   repo: RepoRow,
