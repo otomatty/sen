@@ -1,4 +1,12 @@
-import type { ApiTokenClient, ProjectStatus, StateType } from "./types";
+import type { ApiTokenClient, GoogleChatEventKind, ProjectStatus, StateType } from "./types";
+
+export const GOOGLE_CHAT_EVENTS: { kind: GoogleChatEventKind; label: string; defaultEnabled: boolean }[] = [
+  { kind: "created", label: "課題の作成", defaultEnabled: true },
+  { kind: "state", label: "ステータスの変更（完了・キャンセルを含む）", defaultEnabled: true },
+  { kind: "assignee", label: "担当者の変更", defaultEnabled: true },
+  { kind: "comment", label: "コメントの追加", defaultEnabled: false },
+  { kind: "urgent", label: "優先度が「緊急」になったとき", defaultEnabled: false },
+];
 
 export const PRIORITIES = [
   { value: 0, label: "優先度なし", short: "なし" },
