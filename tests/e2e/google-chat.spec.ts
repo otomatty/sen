@@ -11,7 +11,9 @@ import {
   MAX_MESSAGE_BYTES,
   mergePending,
   nextRetryAt,
+  paceDecision,
   removeSentEvents,
+  SEND_INTERVAL_MS,
   summarizeEvents,
   validateWebhookUrl,
   type ChatEvent,
@@ -96,6 +98,16 @@ test("応答を分類し、再試行は 5 回で打ち切る", () => {
   expect(Array.from({ length: 6 }, (_, attempt) => nextRetryAt(attempt, 1000))).toEqual([
     31_000, 121_000, 601_000, 3_601_000, 21_601_000, null,
   ]);
+});
+
+test("Webhook の送信は次回送信可能な時刻まで待つ", () => {
+  const sentAt = 1000;
+  const nextAllowedAt = sentAt + SEND_INTERVAL_MS;
+  expect(paceDecision(null, sentAt)).toBeNull();
+  expect(paceDecision(nextAllowedAt, nextAllowedAt - 1)).toBe(nextAllowedAt);
+  expect(paceDecision(nextAllowedAt, nextAllowedAt)).toBeNull();
+  expect(paceDecision(nextAllowedAt, nextAllowedAt + 1)).toBeNull();
+  expect(paceDecision(sentAt + 30_000, nextAllowedAt)).toBe(sentAt + 30_000);
 });
 
 test("課題カードに経由元とエスケープ済みの本文、課題へのリンクが入る", () => {

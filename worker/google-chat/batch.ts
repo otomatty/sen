@@ -4,6 +4,11 @@ export const BATCH_WINDOW_MS = 30_000;
 export const MAX_WAIT_MS = 120_000;
 export const RETRY_MS = [30_000, 2 * 60_000, 10 * 60_000, 60 * 60_000, 6 * 60 * 60_000];
 export const MAX_MESSAGE_BYTES = 24_000;
+export const SEND_INTERVAL_MS = 1_100;
+
+export function paceDecision(nextAllowedAt: number | null, now: number): number | null {
+  return nextAllowedAt !== null && nextAllowedAt > now ? nextAllowedAt : null;
+}
 
 function parseUrl(raw: string): URL | null {
   try {

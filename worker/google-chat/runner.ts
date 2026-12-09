@@ -8,7 +8,9 @@ import {
   MAX_WAIT_MS,
   mergePending,
   nextRetryAt,
+  paceDecision,
   removeSentEvents,
+  SEND_INTERVAL_MS,
   summarizeEvents,
   validateWebhookUrl,
   type ChatEvent,
@@ -18,6 +20,8 @@ import { batchWindowMs, chatStatusLabel, postChatMessage, testOriginFor } from "
 import type { WebhookRow } from "./settings";
 
 const PREFIX = "gchat:issue:";
+const PACE_PREFIX = "gchat:pace:";
+const RATE_LIMIT_COOLDOWN_MS = 30_000;
 type Queue = Map<string, PendingChat>;
 type DbHelpers = typeof import("../db");
 
@@ -123,20 +127,41 @@ export class GoogleChatRunner {
     const enabled = JSON.parse(hook.events) as GoogleChatEventKind[];
     const events = summaries.events.filter((event) => enabled.includes(event.kind));
     if (!events.length) return this.finish(key, item);
+
+    const url = validateWebhookUrl(hook.url, testOriginFor(this.env));
+    const paceKey = PACE_PREFIX + hook.id;
+    if (url) {
+      const nextAllowedAt = await this.storage.get<number>(paceKey);
+      const waitUntil = paceDecision(nextAllowedAt ?? null, Date.now());
+      if (waitUntil !== null) {
+        return this.changeState(async () => {
+          if (await this.isCurrent(key, item)) await this.storage.put(key, { ...item, nextAt: waitUntil });
+        });
+      }
+    }
     if (!(await this.isCurrent(key, item))) return;
 
-    const identifier = issue.team_key + "-" + issue.number;
-    const url = validateWebhookUrl(hook.url, testOriginFor(this.env));
-    const { status } = url ? await postChatMessage(url, buildChatMessage({
-      identifier,
-      title: issue.title,
-      teamName: issue.team_name,
-      stateName: issue.state_name ?? "不明",
-      assigneeName: issue.assignee_id ? summaries.names.get(issue.assignee_id) ?? "不明" : null,
-      lines: summarizeEvents(events),
-      issueUrl: hook.app_origin + "/" + issue.workspace_key + "/issue/" + identifier,
-      threadKey: issueId,
-    })) : { status: 400 };
+    let status: number | null = 400;
+    if (url) {
+      const identifier = issue.team_key + "-" + issue.number;
+      const message = buildChatMessage({
+        identifier,
+        title: issue.title,
+        teamName: issue.team_name,
+        stateName: issue.state_name ?? "不明",
+        assigneeName: issue.assignee_id ? summaries.names.get(issue.assignee_id) ?? "不明" : null,
+        lines: summarizeEvents(events),
+        issueUrl: hook.app_origin + "/" + issue.workspace_key + "/issue/" + identifier,
+        threadKey: issueId,
+      });
+      const nextAllowedAt = Date.now() + SEND_INTERVAL_MS;
+      const sending = postChatMessage(url, message);
+      await this.storage.put(paceKey, nextAllowedAt);
+      ({ status } = await sending);
+      if (status === 429) {
+        await this.storage.put(paceKey, Math.max(nextAllowedAt, Date.now() + RATE_LIMIT_COOLDOWN_MS));
+      }
+    }
     const now = Date.now();
     const result = classifyChatResponse(status);
     if (result === "ok") {
