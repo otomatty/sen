@@ -8,6 +8,7 @@ import {
   buildChatMessage,
   classifyChatResponse,
   maskWebhookUrl,
+  MAX_MESSAGE_BYTES,
   mergePending,
   nextRetryAt,
   removeSentEvents,
@@ -118,6 +119,47 @@ test("課題カードに経由元とエスケープ済みの本文、課題へ�
   expect(widgets.find((widget) => widget.buttonList)?.buttonList?.buttons).toEqual([
     { text: "Sen で開く", onClick: { openLink: { url: issueUrl } } },
   ]);
+});
+
+test("絵文字のコメントが 50 件あっても先頭の変更を残してバイト数を制限する", () => {
+  const lines = summarizeEvents(Array.from({ length: 50 }, (_, index) => ({
+    kind: "comment" as const,
+    actorName: String(index + 1).padStart(2, "0") + "名".repeat(38),
+    via: null,
+    comment: "😀".repeat(140),
+  })));
+  const message = buildChatMessage({
+    identifier: "DEF-42", title: "通知の確認", teamName: "開発", stateName: "未着手",
+    assigneeName: null, lines, issueUrl: "https://sen.example/workspace/issue/DEF-42", threadKey: "issue-uuid",
+  });
+  expect(new TextEncoder().encode(JSON.stringify(message)).length).toBeLessThanOrEqual(MAX_MESSAGE_BYTES);
+  const widgets = message.cardsV2[0].card.sections[0].widgets;
+  const paragraph = widgets.find((widget) => widget.textParagraph)?.textParagraph?.text ?? "";
+  const kept = paragraph.split("<br>");
+  const summary = kept.pop();
+  expect(kept.length).toBeGreaterThan(0);
+  expect(kept.length).toBeLessThan(lines.length);
+  expect(kept).toEqual(lines.slice(0, kept.length));
+  expect(summary).toBe(`ほか ${lines.length - kept.length} 件の変更`);
+  expect(message.text).toBe(`DEF-42 通知の確認：${lines[0]}（ほか 49 件）`);
+});
+
+test("先頭の変更だけでバイト上限を超えるときは文字の途中で切らない", () => {
+  const issueUrl = `https://sen.example/${"a".repeat(200)}/issue/DEF-42`;
+  const message = buildChatMessage({
+    identifier: "DEF-42", title: "題".repeat(201), teamName: "組".repeat(101), stateName: "状".repeat(101),
+    assigneeName: "名".repeat(101), lines: ["😀<&".repeat(3000), "後続の変更"], issueUrl, threadKey: "issue-uuid",
+  });
+  expect(new TextEncoder().encode(JSON.stringify(message)).length).toBeLessThanOrEqual(MAX_MESSAGE_BYTES);
+  const card = message.cardsV2[0].card;
+  expect(card.header).toEqual({ title: `DEF-42 ${"題".repeat(200)}`, subtitle: "組".repeat(100) });
+  expect(card.sections[0].widgets).toEqual([
+    { decoratedText: { topLabel: "ステータス", text: "状".repeat(100) } },
+    { decoratedText: { topLabel: "担当者", text: "名".repeat(100) } },
+    { textParagraph: { text: expect.stringMatching(/^(?:😀|&lt;|&amp;)+…<br>ほか 1 件の変更$/u) } },
+    { buttonList: { buttons: [{ text: "Sen で開く", onClick: { openLink: { url: issueUrl } } }] } },
+  ]);
+  expect(message.text).toMatch(/：[😀<&]+…（ほか 1 件）$/u);
 });
 
 test.describe.serial("Google Chat 連携の設定と送信", () => {

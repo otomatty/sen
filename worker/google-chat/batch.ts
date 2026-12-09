@@ -3,6 +3,7 @@ import type { GoogleChatEventKind } from "../../shared/types";
 export const BATCH_WINDOW_MS = 30_000;
 export const MAX_WAIT_MS = 120_000;
 export const RETRY_MS = [30_000, 2 * 60_000, 10 * 60_000, 60 * 60_000, 6 * 60 * 60_000];
+export const MAX_MESSAGE_BYTES = 24_000;
 
 function parseUrl(raw: string): URL | null {
   try {
@@ -126,7 +127,7 @@ function oneLine(text: string): string {
 }
 
 function truncate(text: string, length: number): string {
-  return Array.from(oneLine(text)).slice(0, length).join("");
+  return Array.from(text).slice(0, length).join("");
 }
 
 export function summarizeEvents(events: ResolvedChatEvent[]): string[] {
@@ -136,7 +137,7 @@ export function summarizeEvents(events: ResolvedChatEvent[]): string[] {
       case "created": return actor + " が課題を作成";
       case "state": return actor + " がステータスを「" + (from ?? UNKNOWN_STATE) + "」→「" + (to ?? UNKNOWN_STATE) + "」に変更";
       case "assignee": return actor + " が担当者を「" + (from ?? UNASSIGNED) + "」→「" + (to ?? UNASSIGNED) + "」に変更";
-      case "comment": return comment == null ? actor + " がコメント" : actor + " がコメント：" + truncate(comment, 140);
+      case "comment": return comment == null ? actor + " がコメント" : actor + " がコメント：" + truncate(oneLine(comment), 140);
       case "urgent": return actor + " が優先度を「緊急」に変更";
     }
   });
@@ -156,25 +157,72 @@ export function buildChatMessage(input: {
   issueUrl: string;
   threadKey: string;
 }) {
-  const title = input.identifier + " " + truncate(input.title, 200);
-  const firstLine = input.lines.length ? "：" + oneLine(input.lines[0]) : "";
+  const title = input.identifier + " " + truncate(oneLine(input.title), 200);
+  const subtitle = truncate(input.teamName, 100);
+  const stateText = escapeChatHtml(truncate(input.stateName, 100));
+  const assigneeText = escapeChatHtml(truncate(input.assigneeName ?? UNASSIGNED, 100));
   const remaining = input.lines.length > 1 ? "（ほか " + (input.lines.length - 1) + " 件）" : "";
-  return {
-    text: oneLine(title) + firstLine + remaining,
-    thread: { threadKey: input.threadKey },
-    cardsV2: [{
-      cardId: input.threadKey,
-      card: {
-        header: { title, subtitle: input.teamName },
-        sections: [{
-          widgets: [
-            { decoratedText: { topLabel: "ステータス", text: escapeChatHtml(input.stateName) } },
-            { decoratedText: { topLabel: "担当者", text: escapeChatHtml(input.assigneeName ?? UNASSIGNED) } },
-            { textParagraph: { text: input.lines.map(escapeChatHtml).join("<br>") } },
-            { buttonList: { buttons: [{ text: "Sen で開く", onClick: { openLink: { url: input.issueUrl } } }] } },
-          ],
-        }],
-      },
-    }],
-  };
+  const encoder = new TextEncoder();
+
+  function render(lines: string[], includeLink = true) {
+    const firstLine = lines.length ? "：" + oneLine(lines[0]) : "";
+    const omitted = input.lines.length - lines.length;
+    const paragraph = lines.map(escapeChatHtml);
+    if (omitted) paragraph.push(`ほか ${omitted} 件の変更`);
+    const widgets = [
+      { decoratedText: { topLabel: "ステータス", text: stateText } },
+      { decoratedText: { topLabel: "担当者", text: assigneeText } },
+      { textParagraph: { text: paragraph.join("<br>") } },
+      { buttonList: { buttons: [{ text: "Sen で開く", onClick: { openLink: { url: input.issueUrl } } }] } },
+    ];
+    if (!includeLink) widgets.pop();
+    return {
+      text: oneLine(title) + firstLine + remaining,
+      thread: { threadKey: input.threadKey },
+      cardsV2: [{
+        cardId: input.threadKey,
+        card: {
+          header: { title, subtitle },
+          sections: [{ widgets }],
+        },
+      }],
+    };
+  }
+
+  function fits(message: ReturnType<typeof render>) {
+    return encoder.encode(JSON.stringify(message)).length <= MAX_MESSAGE_BYTES;
+  }
+
+  // 短い本文でもリンクが収まらない場合だけ、ボタンを外して組み立て直す。
+  for (const includeLink of [true, false]) {
+    const lines = [...input.lines];
+    let message = render(lines, includeLink);
+    while (!fits(message) && lines.length > 1) {
+      lines.pop();
+      message = render(lines, includeLink);
+    }
+    if (fits(message)) return message;
+    if (!lines.length) continue;
+
+    let best = render(["…"], includeLink);
+    if (!fits(best)) continue;
+
+    // 省略記号を付けた先頭行で、バイト数に収まる最長の接頭部分を探す。
+    const characters = Array.from(lines[0]);
+    let low = 1;
+    let high = characters.length - 1;
+    while (low <= high) {
+      const length = Math.floor((low + high) / 2);
+      const candidate = render([characters.slice(0, length).join("") + "…"], includeLink);
+      if (fits(candidate)) {
+        best = candidate;
+        low = length + 1;
+      } else {
+        high = length - 1;
+      }
+    }
+    return best;
+  }
+
+  throw new RangeError("Google Chat のメッセージが上限を超えています");
 }
