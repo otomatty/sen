@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Link, NavLink, useLocation, useNavigate, useParams } from "react-router";
+import { Link, NavLink, useParams } from "react-router";
 import { ChevronLeft, ChevronRight, Download, LayoutGrid, Plus, RefreshCw, SlidersHorizontal, Sparkles, Tag, Trash2, User, Users } from "lucide-react";
 import type { StateType } from "../../../shared/types";
 import { AVATAR_COLORS, PALETTE, STATE_TYPES } from "../../../shared/constants";
@@ -31,7 +31,7 @@ import { confirmDialog } from "../../components/ConfirmDialog";
 import { applyUpdate, installApp, isIOS, usePWA } from "../../app/pwa";
 import type { Me } from "../../../shared/types";
 import { AiSettings } from "./AiSettings";
-import { DeleteAccountDialog } from "./DeleteAccountDialog";
+import { DeleteAccountDialog, useDeleteAccountQuery } from "./DeleteAccountDialog";
 import { GitHubSection } from "./GitHubSettings";
 import { GoogleChatSection } from "./GoogleChatSettings";
 import { Field, Section } from "./parts";
@@ -141,16 +141,7 @@ function ProfileSettings() {
 }
 
 function DeleteAccountSection() {
-  const { pathname, search, hash } = useLocation();
-  const navigate = useNavigate();
-  const [open, setOpen] = useState(false);
-  useEffect(() => {
-    const params = new URLSearchParams(search);
-    if (params.get("delete") !== "1") return;
-    setOpen(true);
-    params.delete("delete");
-    navigate({ pathname, search: params.toString(), hash }, { replace: true });
-  }, [pathname, search, hash, navigate]);
+  const [open, setOpen] = useDeleteAccountQuery();
 
   return (
     <Section title="アカウントの削除" description="アカウントと、あなたの設定・AI 連携・通知を削除します。元に戻せません。">

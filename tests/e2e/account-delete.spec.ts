@@ -374,6 +374,29 @@ async function openDeletionDialog(page: Page, ws: string) {
   return page.getByTestId("delete-account-dialog");
 }
 
+test("ワークスペースを持たないユーザーが作成画面からアカウントを削除できる", async ({ page }) => {
+  const email = await devSignIn(page);
+  await page.goto("/new-workspace");
+  await page.getByTestId("new-workspace-delete-account").click();
+
+  const dialog = page.getByTestId("delete-account-dialog");
+  await expect(dialog.getByText("参加しているワークスペースはありません。", { exact: true })).toBeVisible();
+  await dialog.getByLabel("メールアドレスを入力して確認").fill(email);
+  await dialog.getByRole("button", { name: "アカウントを削除する" }).click();
+
+  await expect(page).toHaveURL(/\/login$/);
+  await expect(page.getByTestId("login-form").getByRole("status")).toHaveText("アカウントを削除しました");
+});
+
+test("ワークスペース作成画面に再ログインから戻ると削除ダイアログが開く", async ({ page }) => {
+  await devSignIn(page);
+  await page.goto("/new-workspace?delete=1");
+
+  const dialog = page.getByTestId("delete-account-dialog");
+  await expect(dialog.getByText("参加しているワークスペースはありません。", { exact: true })).toBeVisible();
+  await expect(page).toHaveURL(/\/new-workspace$/);
+});
+
 test("ワークスペースごとの扱いを確認し、メールアドレスを入力してアカウントを削除できる", async ({ page, browser }) => {
   const email = await devSignIn(page);
   const own = await createWorkspace(page, "自分だけのワークスペース");

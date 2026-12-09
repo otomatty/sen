@@ -1964,7 +1964,8 @@
   margin-top: 16px !important;
   color: var(--text-secondary);
 }
-.auth-switch a {
+.auth-switch a,
+.auth-switch button {
   color: var(--accent-text);
 }
 .auth-foot {

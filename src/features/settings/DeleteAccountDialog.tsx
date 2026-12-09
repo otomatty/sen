@@ -3,7 +3,7 @@ import {
   AlertTriangle, Ban, Bell, CircleCheck, ExternalLink, FileText, History, KeyRound, LogOut,
   MessageSquare, Paperclip, RotateCcw, Sparkles, Trash2, User, Users,
 } from "lucide-react";
-import { Link, useLocation } from "react-router";
+import { Link, useLocation, useNavigate } from "react-router";
 import type { AccountDeletionPreview } from "../../../shared/types";
 import { canChangeAccount, deleteCurrentAccount, signInWithGoogle } from "../../app/session";
 import { GoogleIcon } from "../../components/icons";
@@ -31,6 +31,21 @@ const WORKSPACE_OUTCOMES = {
   blocked: { icon: Ban, label: "対応が必要", className: "pill warn" },
   delete_workspace: { icon: Trash2, label: "一緒に削除", className: "pill danger" },
 };
+
+export function useDeleteAccountQuery(enabled = true) {
+  const { pathname, search, hash } = useLocation();
+  const navigate = useNavigate();
+  const [open, setOpen] = useState(false);
+  useEffect(() => {
+    if (!enabled) return;
+    const params = new URLSearchParams(search);
+    if (params.get("delete") !== "1") return;
+    setOpen(true);
+    params.delete("delete");
+    navigate({ pathname, search: params.toString(), hash }, { replace: true });
+  }, [enabled, pathname, search, hash, navigate]);
+  return [open, setOpen] as const;
+}
 
 export function DeleteAccountDialog({ onClose }: { onClose: () => void }) {
   const { pathname, search, hash } = useLocation();
