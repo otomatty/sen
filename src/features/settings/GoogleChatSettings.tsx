@@ -75,12 +75,28 @@ function GoogleChatForm({ wsKey, teamId }: { wsKey: string; teamId: string }) {
     setDraftEvents(null);
   };
 
+  const refreshHook = async () => {
+    try {
+      const next = await loadHook(listPath, teamId);
+      setHook(next);
+      if (!next) resetForm();
+    } catch {
+      // 読み直せなければ、最後に取得できた設定を表示する。
+    }
+  };
+
   const save = () => runAction(async () => {
     const body: GoogleChatSaveRequest = showUrl ? { url: url.trim(), events } : { events };
-    const result = await api<{ hook: GoogleChatHook }>(teamPath + query, { method: "PUT", body });
-    setHook(result.hook);
-    resetForm();
-    toast(hook ? "保存しました" : "登録しました");
+    try {
+      const result = await api<{ hook: GoogleChatHook }>(teamPath + query, { method: "PUT", body });
+      setHook(result.hook);
+      resetForm();
+      toast(hook ? "保存しました" : "登録しました");
+    } catch (error) {
+      if (!(error instanceof ApiError) || error.status !== 404) throw error;
+      toast(error.message, { kind: "error" });
+      await refreshHook();
+    }
   }, "保存に失敗しました");
 
   const sendTest = () => runAction(async () => {
@@ -90,13 +106,7 @@ function GoogleChatForm({ wsKey, teamId }: { wsKey: string; teamId: string }) {
       toast("テスト送信しました。Google Chat を確かめてください");
     } catch (error) {
       toast(error instanceof ApiError ? error.message : "テスト送信に失敗しました", { kind: "error" });
-      try {
-        const next = await loadHook(listPath, teamId);
-        setHook(next);
-        if (!next) resetForm();
-      } catch {
-        // 読み直せなければ、最後に取得できた設定を表示する。
-      }
+      await refreshHook();
     }
   }, "テスト送信に失敗しました");
 
@@ -133,7 +143,7 @@ function GoogleChatForm({ wsKey, teamId }: { wsKey: string; teamId: string }) {
               {(hook.disabled || hook.lastError) && (
                 <div className="text-danger" data-testid="google-chat-error" role="status">
                   {hook.lastError && <div>{hook.lastError}</div>}
-                  {hook.disabled && <div>送信を止めています。URL を登録し直すか、テスト送信が成功すると再開します。</div>}
+                  {hook.disabled && <div>送信を止めています。新しい URL を登録するか、テスト送信が成功すると再開します。</div>}
                 </div>
               )}
             </Field>

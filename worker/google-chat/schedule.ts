@@ -40,9 +40,9 @@ export async function scheduleGoogleChat(env: Env, ws: WorkspaceRow, changes: Ch
     }
     if (!byIssue.size) return;
 
-    const issues = await all<{ id: string; team_id: string; priority: number; events: string }>(
+    const issues = await all<{ id: string; team_id: string; events: string }>(
       env.DB,
-      `SELECT i.id, i.team_id, i.priority, h.events
+      `SELECT i.id, i.team_id, h.events
        FROM issues i JOIN google_chat_webhooks h ON h.team_id = i.team_id AND h.workspace_id = i.workspace_id
        WHERE i.workspace_id = ? AND h.disabled_at IS NULL AND i.id IN (SELECT value FROM json_each(?))`,
       ws.id, JSON.stringify([...byIssue.keys()]),
@@ -50,7 +50,7 @@ export async function scheduleGoogleChat(env: Env, ws: WorkspaceRow, changes: Ch
     const items = issues.flatMap((issue) => {
       const enabled = JSON.parse(issue.events) as GoogleChatEventKind[];
       const events = (byIssue.get(issue.id) ?? []).flatMap((event): ChatEvent[] =>
-        event.kind === "created" && issue.priority === 1 ? [event, { ...event, kind: "urgent" }] : [event],
+        event.kind === "created" && event.data.priority === 1 ? [event, { ...event, kind: "urgent" }] : [event],
       ).filter((event) => enabled.includes(event.kind));
       events.sort((a, b) => a.at - b.at);
       return events.length ? [{ teamId: issue.team_id, issueId: issue.id, events }] : [];

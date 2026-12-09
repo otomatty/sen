@@ -13,6 +13,7 @@ import {
   SEND_INTERVAL_MS,
   summarizeEvents,
   validateWebhookUrl,
+  webhookSpaceId,
   type ChatEvent,
   type PendingChat,
 } from "./batch";
@@ -129,8 +130,9 @@ export class GoogleChatRunner {
     if (!events.length) return this.finish(key, item);
 
     const url = validateWebhookUrl(hook.url, testOriginFor(this.env));
-    const paceKey = PACE_PREFIX + hook.id;
-    if (url) {
+    const spaceId = url ? webhookSpaceId(url) : null;
+    const paceKey = spaceId ? PACE_PREFIX + spaceId : null;
+    if (paceKey) {
       const nextAllowedAt = await this.storage.get<number>(paceKey);
       const waitUntil = paceDecision(nextAllowedAt ?? null, Date.now());
       if (waitUntil !== null) {
@@ -142,7 +144,7 @@ export class GoogleChatRunner {
     if (!(await this.isCurrent(key, item))) return;
 
     let status: number | null = 400;
-    if (url) {
+    if (url && paceKey) {
       const identifier = issue.team_key + "-" + issue.number;
       const message = buildChatMessage({
         identifier,
@@ -151,6 +153,7 @@ export class GoogleChatRunner {
         stateName: issue.state_name ?? "不明",
         assigneeName: issue.assignee_id ? summaries.names.get(issue.assignee_id) ?? "不明" : null,
         lines: summarizeEvents(events),
+        omittedBefore: item.dropped,
         issueUrl: hook.app_origin + "/" + issue.workspace_key + "/issue/" + identifier,
         threadKey: issueId,
       });
@@ -191,7 +194,7 @@ export class GoogleChatRunner {
       this.env.DB,
       `UPDATE google_chat_webhooks SET disabled_at = ?, last_error = ?, last_error_at = ?
        WHERE id = ? AND url = ? RETURNING id`,
-      now, "Webhook URL が無効です（" + label + "）。URL を登録し直してください", now, hook.id, hook.url,
+      now, "Webhook URL が無効です（" + label + "）。", now, hook.id, hook.url,
     );
     if (updated) {
       for (const [otherKey, other] of items) {
@@ -257,8 +260,8 @@ export class GoogleChatRunner {
   private finishSent(key: string, item: PendingChat): Promise<void> {
     return this.changeState(async () => {
       const current = await this.storage.get<PendingChat>(key);
-      if (!current) return;
-      const remaining = current.token === item.token ? null : removeSentEvents(current, item.events);
+      if (!current || current.teamId !== item.teamId || current.workspaceId !== item.workspaceId) return;
+      const remaining = current.token === item.token ? null : removeSentEvents(current, item.events, item.dropped);
       if (remaining) await this.storage.put(key, remaining);
       else await this.storage.delete(key);
     });

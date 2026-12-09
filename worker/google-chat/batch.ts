@@ -5,6 +5,8 @@ export const MAX_WAIT_MS = 120_000;
 export const RETRY_MS = [30_000, 2 * 60_000, 10 * 60_000, 60 * 60_000, 6 * 60 * 60_000];
 export const MAX_MESSAGE_BYTES = 24_000;
 export const SEND_INTERVAL_MS = 1_100;
+const MAX_PENDING_EVENTS = 50;
+const WEBHOOK_PATH = /^\/v1\/spaces\/([^/]+)\/messages$/;
 
 export function paceDecision(nextAllowedAt: number | null, now: number): number | null {
   return nextAllowedAt !== null && nextAllowedAt > now ? nextAllowedAt : null;
@@ -18,6 +20,10 @@ function parseUrl(raw: string): URL | null {
   }
 }
 
+export function webhookSpaceId(raw: string): string | null {
+  return parseUrl(raw)?.pathname.match(WEBHOOK_PATH)?.[1] ?? null;
+}
+
 export function validateWebhookUrl(raw: string, testOrigin?: string | null): string | null {
   if (raw.length > 2_000) return null;
   const url = parseUrl(raw.trim());
@@ -25,7 +31,7 @@ export function validateWebhookUrl(raw: string, testOrigin?: string | null): str
   const allowedTestOrigin = testOrigin ? parseUrl(testOrigin)?.origin : null;
   const allowedTestUrl = (url.protocol === "http:" || url.protocol === "https:") && url.origin === allowedTestOrigin;
   if (url.origin !== "https://chat.googleapis.com" && !allowedTestUrl) return null;
-  if (!/^\/v1\/spaces\/[^/]+\/messages$/.test(url.pathname)) return null;
+  if (!WEBHOOK_PATH.test(url.pathname)) return null;
   if (!url.searchParams.get("key") || !url.searchParams.get("token")) return null;
   url.hash = "";
   return url.href.length <= 2_000 ? url.href : null;
@@ -56,6 +62,7 @@ export type PendingChat = ChatBatch & {
   nextAt: number;
   attempts: number;
   token: string;
+  dropped?: number;
 };
 
 export function mergePending(
@@ -66,9 +73,12 @@ export function mergePending(
   token: string,
 ): PendingChat {
   const firstAt = existing?.firstAt ?? now;
+  const events = [...(existing?.events ?? []), ...incoming.events];
+  const dropped = (existing?.dropped ?? 0) + Math.max(0, events.length - MAX_PENDING_EVENTS);
   return {
     ...incoming,
-    events: [...(existing?.events ?? []), ...incoming.events].slice(-50),
+    events: events.slice(-MAX_PENDING_EVENTS),
+    dropped,
     firstAt,
     nextAt: existing && existing.attempts > 0
       ? existing.nextAt
@@ -78,9 +88,12 @@ export function mergePending(
   };
 }
 
-export function removeSentEvents(current: PendingChat, sent: ChatEvent[]): PendingChat | null {
+export function removeSentEvents(current: PendingChat, sent: ChatEvent[], sentDropped = 0): PendingChat | null {
+  const droppedSinceSend = Math.max(0, (current.dropped ?? 0) - sentDropped);
+  // 送信中に上限からあふれた先頭の出来事は、送信済みの分からも取り除く。
+  const evictedSent = Math.min(sent.length, droppedSinceSend);
   const counts = new Map<string, number>();
-  for (const event of sent) {
+  for (const event of sent.slice(evictedSent)) {
     const key = JSON.stringify(event);
     counts.set(key, (counts.get(key) ?? 0) + 1);
   }
@@ -91,12 +104,12 @@ export function removeSentEvents(current: PendingChat, sent: ChatEvent[]): Pendi
     counts.set(key, count - 1);
     return false;
   });
-  return events.length ? { ...current, events, attempts: 0 } : null;
+  return events.length ? { ...current, events, attempts: 0, dropped: droppedSinceSend - evictedSent } : null;
 }
 
 export function applyRetry(current: PendingChat, failed: PendingChat, retryAt: number | null): PendingChat | null {
   const sameToken = current.token === failed.token;
-  if (retryAt === null) return sameToken ? null : removeSentEvents(current, failed.events);
+  if (retryAt === null) return sameToken ? null : removeSentEvents(current, failed.events, failed.dropped);
   return {
     ...current,
     attempts: failed.attempts + 1,
@@ -159,6 +172,7 @@ export function buildChatMessage(input: {
   stateName: string;
   assigneeName: string | null;
   lines: string[];
+  omittedBefore?: number;
   issueUrl: string;
   threadKey: string;
 }) {
@@ -166,12 +180,14 @@ export function buildChatMessage(input: {
   const subtitle = truncate(input.teamName, 100);
   const stateText = escapeChatHtml(truncate(input.stateName, 100));
   const assigneeText = escapeChatHtml(truncate(input.assigneeName ?? UNASSIGNED, 100));
-  const remaining = input.lines.length > 1 ? "（ほか " + (input.lines.length - 1) + " 件）" : "";
+  const omittedBefore = input.omittedBefore ?? 0;
+  const otherChanges = Math.max(0, input.lines.length - 1) + omittedBefore;
+  const remaining = otherChanges > 0 ? `（ほか ${otherChanges} 件）` : "";
   const encoder = new TextEncoder();
 
   function render(lines: string[], includeLink = true) {
     const firstLine = lines.length ? "：" + oneLine(lines[0]) : "";
-    const omitted = input.lines.length - lines.length;
+    const omitted = input.lines.length - lines.length + omittedBefore;
     const paragraph = lines.map(escapeChatHtml);
     if (omitted) paragraph.push(`ほか ${omitted} 件の変更`);
     const widgets = [

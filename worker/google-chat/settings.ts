@@ -104,7 +104,7 @@ export function googleChatSettings(requireUser: MiddlewareHandler<AppEnv>, requi
          WHERE workspace_id = ? AND team_id = ? RETURNING *`,
         events, origin, now, workspaceId, teamId,
       );
-    if (!row) return err(c, INVALID_URL);
+    if (!row) return url ? err(c, INVALID_URL) : err(c, "Google Chat 連携が登録されていません", 404);
     return c.json({ hook: toHook(row) });
   });
 

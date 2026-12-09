@@ -540,7 +540,7 @@ export async function applyMutation(ctx: MutationCtx, m: Mutation): Promise<void
       );
       await syncAttachmentRefs(ctx, "issue", a.id, description);
       touch(ctx, "issue", a.id);
-      await addActivity(ctx, a.id, "created", { stateType: state.type });
+      await addActivity(ctx, a.id, "created", { stateType: state.type, priority });
       if (assigneeId) await addNotifications(ctx, [assigneeId], a.id, "assigned");
       return;
     }

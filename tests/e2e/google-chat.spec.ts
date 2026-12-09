@@ -16,6 +16,7 @@ import {
   SEND_INTERVAL_MS,
   summarizeEvents,
   validateWebhookUrl,
+  webhookSpaceId,
   type ChatEvent,
 } from "../../worker/google-chat/batch";
 import { googleChatRequests, mockWebhookUrl, resetGoogleChatMock, setGoogleChatResponse, startGoogleChatMock } from "./google-chat-mock";
@@ -45,6 +46,14 @@ test("Webhook URL の表示は token の末尾 6 文字だけを含む", () => {
   expect(maskWebhookUrl(webhookUrl)).toBe("…abcdef");
 });
 
+test("Webhook の送信間隔に使うスペース ID は URL のパスから取る", () => {
+  expect(webhookSpaceId(webhookUrl)).toBe("sen");
+  expect(webhookSpaceId(webhookUrl.replace("secret-abcdef", "another-token"))).toBe("sen");
+  expect(webhookSpaceId(mockWebhookUrl("another-space"))).toBe("another-space");
+  expect(webhookSpaceId(webhookUrl.replace("/messages", "/members"))).toBeNull();
+  expect(webhookSpaceId("URL ではない")).toBeNull();
+});
+
 const created: ChatEvent = { kind: "created", actorId: "actor", via: null, at: 1000, data: {} };
 const state: ChatEvent = { kind: "state", actorId: "actor", via: null, at: 1200, data: { from: "todo", to: "doing" } };
 const batch = { workspaceId: "workspace", teamId: "team", issueId: "issue", events: [created] };
@@ -59,6 +68,7 @@ test("通知のまとめは待機時間に上限があり、最新 50 件を保�
   const third = mergePending(second, { ...batch, events: more }, 1900, batchOptions, "third");
   expect(third).toMatchObject({ firstAt: 1000, nextAt: 2000, attempts: 0 });
   expect(third.events).toEqual([state, ...more]);
+  expect(third.dropped).toBe(1);
 
   const retrying = { ...first, attempts: 1, nextAt: 32_000 };
   const laterState = { ...state, at: 2500 };
@@ -89,6 +99,25 @@ test("再試行を使い切ると、失敗した分を取り除き残りを残�
   expect(applyRetry(current, failed, null)).toEqual({ ...current, events: [state], attempts: 0 });
   expect(applyRetry({ ...current, events: [created] }, failed, null)).toBeNull();
   expect(applyRetry(failed, failed, null)).toBeNull();
+});
+
+test("上限で省いた件数は再試行に引き継ぎ、完了した分を差し引く", () => {
+  const oldEvents = Array.from({ length: 52 }, (_, at) => ({ ...created, at }));
+  const newEvents = Array.from({ length: 53 }, (_, index) => ({ ...state, at: 100 + index }));
+  const sending = mergePending(null, { ...batch, events: oldEvents }, 1000, batchOptions, "sending");
+  expect(sending.dropped).toBe(2);
+
+  // 送信済みの行と同じ内容でも、送信中に追加した出来事は次回分に残す。
+  const duplicate = sending.events[0];
+  const overlapping = mergePending(sending, { ...batch, events: [duplicate] }, 1200, batchOptions, "overlapping");
+  expect(removeSentEvents(overlapping, sending.events, sending.dropped)).toMatchObject({ events: [duplicate], dropped: 0 });
+
+  const current = mergePending(overlapping, { ...batch, events: newEvents }, 1300, batchOptions, "current");
+  expect(current.dropped).toBe(56);
+  expect(applyRetry(current, sending, 31_000)).toMatchObject({ dropped: 56, attempts: 1 });
+  const remaining = { events: newEvents.slice(-50), dropped: 4, attempts: 0 };
+  expect(removeSentEvents(current, sending.events, sending.dropped)).toMatchObject(remaining);
+  expect(applyRetry(current, sending, null)).toMatchObject(remaining);
 });
 
 test("応答を分類し、再試行は 5 回で打ち切る", () => {
@@ -142,7 +171,7 @@ test("絵文字のコメントが 50 件あっても先頭の変更を残して�
   })));
   const message = buildChatMessage({
     identifier: "DEF-42", title: "通知の確認", teamName: "開発", stateName: "未着手",
-    assigneeName: null, lines, issueUrl: "https://sen.example/workspace/issue/DEF-42", threadKey: "issue-uuid",
+    assigneeName: null, lines, omittedBefore: 7, issueUrl: "https://sen.example/workspace/issue/DEF-42", threadKey: "issue-uuid",
   });
   expect(new TextEncoder().encode(JSON.stringify(message)).length).toBeLessThanOrEqual(MAX_MESSAGE_BYTES);
   const widgets = message.cardsV2[0].card.sections[0].widgets;
@@ -152,8 +181,17 @@ test("絵文字のコメントが 50 件あっても先頭の変更を残して�
   expect(kept.length).toBeGreaterThan(0);
   expect(kept.length).toBeLessThan(lines.length);
   expect(kept).toEqual(lines.slice(0, kept.length));
-  expect(summary).toBe(`ほか ${lines.length - kept.length} 件の変更`);
-  expect(message.text).toBe(`DEF-42 通知の確認：${lines[0]}（ほか 49 件）`);
+  expect(summary).toBe(`ほか ${lines.length - kept.length + 7} 件の変更`);
+  expect(message.text).toBe(`DEF-42 通知の確認：${lines[0]}（ほか 56 件）`);
+});
+
+test("本文にすべての行が収まっても上限で省いた件数を表示する", () => {
+  const message = buildChatMessage({
+    identifier: "DEF-42", title: "通知の確認", teamName: "開発", stateName: "未着手", assigneeName: null,
+    lines: ["課題を作成"], omittedBefore: 2, issueUrl: "https://sen.example/workspace/issue/DEF-42", threadKey: "issue-uuid",
+  });
+  const widgets = message.cardsV2[0].card.sections[0].widgets;
+  expect(widgets.find((widget) => widget.textParagraph)?.textParagraph?.text).toBe("課題を作成<br>ほか 2 件の変更");
 });
 
 test("先頭の変更だけでバイト上限を超えるときは文字の途中で切らない", () => {
@@ -248,7 +286,8 @@ test.describe.serial("Google Chat 連携の設定と送信", () => {
 
   test.beforeAll(async ({ browser }) => {
     server = await startGoogleChatMock();
-    page = await browser.newPage();
+    const context = await browser.newContext();
+    page = await context.newPage();
     ({ ws } = await signupViaUi(page, { name: adminName, workspace: "Google Chat E2E" }));
     const data = await bootstrap();
     [team] = data.teams;
@@ -318,7 +357,7 @@ test.describe.serial("Google Chat 連携の設定と送信", () => {
   test("課題の作成はまとめの待機後に課題へのリンク付きで届く", async () => {
     const title = "Google Chat 通知の確認";
     const startedAt = Date.now();
-    await mutate({ type: "issue.create", args: { id: issueId, teamId: team.id, stateId: todo.id, title } });
+    await mutate({ type: "issue.create", args: { id: issueId, teamId: team.id, stateId: todo.id, title, priority: 1 } });
     const issue = (await bootstrap()).issues.find((item) => item.id === issueId);
     expect(issue?.number).toBeGreaterThan(0);
     const identifier = `${team.key}-${issue?.number}`;
@@ -329,6 +368,8 @@ test.describe.serial("Google Chat 連携の設定と送信", () => {
     expect(card.paragraph).toContain("課題を作成");
     expect(card.button?.text).toBe("Sen で開く");
     expect(card.button?.onClick.openLink.url.endsWith(`/${ws}/issue/${identifier}`)).toBe(true);
+    await page.goto(`/${ws}/issue/${identifier}`);
+    await expect(page.getByText(`${adminName}が課題を作成しました`)).toBeVisible();
   });
 
   test("続けて変えたステータスと担当者は同じ課題の通知 1 通にまとまる", async () => {
@@ -347,6 +388,7 @@ test.describe.serial("Google Chat 連携の設定と送信", () => {
   test("コメントの通知は設定を保存して有効にすると届く", async () => {
     await comment("通知の対象外のコメント");
     await expectNoMoreRequests(0);
+    await page.goto(settingsPath());
     const checkbox = page.getByTestId("google-chat-event-comment");
     await checkbox.check();
     await page.getByTestId("google-chat-save").click();
@@ -414,5 +456,34 @@ test.describe.serial("Google Chat 連携の設定と送信", () => {
     expect(await hook()).toBeUndefined();
     await updateIssue({ assigneeId: null });
     await expectNoMoreRequests(0);
+  });
+
+  test("別のタブで連携を削除してから保存すると未登録の表示に戻る", async () => {
+    const save = page.getByTestId("google-chat-save");
+    const url = page.getByTestId("google-chat-url");
+    await url.fill(mockWebhookUrl(spaceId));
+    await save.click();
+    await expect(save).toHaveText("保存");
+    await page.getByTestId("google-chat-event-comment").check();
+
+    const other = await page.context().newPage();
+    try {
+      await other.goto(settingsPath());
+      await other.getByTestId("google-chat-delete").click();
+      await other.getByTestId("confirm-dialog").getByRole("button", { name: "削除", exact: true }).click();
+      await expect(other.getByTestId("google-chat-save")).toHaveText("登録");
+    } finally {
+      await other.close();
+    }
+
+    const response = page.waitForResponse((result) => result.request().method() === "PUT"
+      && new URL(result.url()).pathname === `/api/google-chat/${team.id}`);
+    await save.click();
+    expect((await response).status()).toBe(404);
+    await expect(toast("Google Chat 連携が登録されていません")).toBeVisible();
+    await expect(url).toHaveValue("");
+    await expect(save).toHaveText("登録");
+    await expect(save).toBeDisabled();
+    await expect(page.getByTestId("google-chat-event-comment")).not.toBeChecked();
   });
 });
