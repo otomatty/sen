@@ -2,6 +2,7 @@ import { markdownToText } from "../../shared/markdown";
 import type { GoogleChatEventKind } from "../../shared/types";
 import type { Env } from "../env";
 import {
+  applyRetry,
   buildChatMessage,
   classifyChatResponse,
   MAX_WAIT_MS,
@@ -111,17 +112,17 @@ export class GoogleChatRunner {
        WHERE i.id = ? AND i.workspace_id = ? AND i.team_id = ?`,
       issueId, workspaceId, teamId,
     );
-    if (!issue) return this.finish(key, item, null);
+    if (!issue) return this.finish(key, item);
 
     const summaries = await this.loadSummaries(db, item, issue.assignee_id);
     // 送信の直前に、登録の削除や通知する出来事の変更を反映する。
     const hook = await db.first<WebhookRow>(
       this.env.DB, "SELECT * FROM google_chat_webhooks WHERE workspace_id = ? AND team_id = ?", workspaceId, teamId,
     );
-    if (!hook || hook.disabled_at !== null) return this.finish(key, item, null);
+    if (!hook || hook.disabled_at !== null) return this.finish(key, item);
     const enabled = JSON.parse(hook.events) as GoogleChatEventKind[];
     const events = summaries.events.filter((event) => enabled.includes(event.kind));
-    if (!events.length) return this.finish(key, item, null);
+    if (!events.length) return this.finish(key, item);
     if (!(await this.isCurrent(key, item))) return;
 
     const identifier = issue.team_key + "-" + issue.number;
@@ -149,30 +150,32 @@ export class GoogleChatRunner {
       return;
     }
 
-    const nextAt = result === "retry" ? nextRetryAt(item.attempts, now) : null;
-    if (nextAt !== null) return this.finish(key, item, nextAt);
     const label = chatStatusLabel(status);
-    if (result === "disable") {
-      const updated = await db.first<{ id: string }>(
-        this.env.DB,
-        `UPDATE google_chat_webhooks SET disabled_at = ?, last_error = ?, last_error_at = ?
-         WHERE id = ? AND url = ? RETURNING id`,
-        now, "Webhook URL が無効です（" + label + "）。URL を登録し直してください", now, hook.id, hook.url,
-      );
-      if (updated) {
-        for (const [otherKey, other] of items) {
-          if (otherKey !== key && other.workspaceId === workspaceId && other.teamId === teamId) {
-            await this.finish(otherKey, other, null);
-          }
+    if (result === "retry") {
+      const retryAt = nextRetryAt(item.attempts, now);
+      if (retryAt === null && await this.isCurrent(key, item)) {
+        await db.run(
+          this.env.DB, "UPDATE google_chat_webhooks SET last_error = ?, last_error_at = ? WHERE id = ? AND url = ?",
+          "Google Chat に送れませんでした（" + label + "）", now, hook.id, hook.url,
+        );
+      }
+      return this.finish(key, item, retryAt);
+    }
+
+    const updated = await db.first<{ id: string }>(
+      this.env.DB,
+      `UPDATE google_chat_webhooks SET disabled_at = ?, last_error = ?, last_error_at = ?
+       WHERE id = ? AND url = ? RETURNING id`,
+      now, "Webhook URL が無効です（" + label + "）。URL を登録し直してください", now, hook.id, hook.url,
+    );
+    if (updated) {
+      for (const [otherKey, other] of items) {
+        if (otherKey !== key && other.workspaceId === workspaceId && other.teamId === teamId) {
+          await this.finish(otherKey, other);
         }
       }
-    } else if (await this.isCurrent(key, item)) {
-      await db.run(
-        this.env.DB, "UPDATE google_chat_webhooks SET last_error = ?, last_error_at = ? WHERE id = ? AND url = ?",
-        "Google Chat に送れませんでした（" + label + "）", now, hook.id, hook.url,
-      );
     }
-    await this.finish(key, item, null);
+    await this.finish(key, item);
   }
 
   private async loadSummaries(db: DbHelpers, item: PendingChat, assigneeId: string | null) {
@@ -237,11 +240,15 @@ export class GoogleChatRunner {
   }
 
   // 送信の間も印を付けられる。書き込みと token の比較は同じ順番待ちに並べる。
-  private finish(key: string, item: PendingChat, nextAt: number | null): Promise<void> {
+  // retryAt の省略は通常の取り消し、null は再試行の打ち切りを表す。
+  private finish(key: string, item: PendingChat, retryAt?: number | null): Promise<void> {
     return this.changeState(async () => {
-      if (!(await this.isCurrent(key, item))) return;
-      if (nextAt === null) await this.storage.delete(key);
-      else await this.storage.put<PendingChat>(key, { ...item, attempts: item.attempts + 1, nextAt });
+      const current = await this.storage.get<PendingChat>(key);
+      if (!current || current.teamId !== item.teamId || current.workspaceId !== item.workspaceId) return;
+      if (retryAt === undefined && current.token !== item.token) return;
+      const remaining = retryAt === undefined ? null : applyRetry(current, item, retryAt);
+      if (remaining) await this.storage.put(key, remaining);
+      else await this.storage.delete(key);
     });
   }
 

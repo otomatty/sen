@@ -4,6 +4,7 @@ import { setTimeout } from "node:timers/promises";
 import { expect, test, type Page } from "@playwright/test";
 import type { BootstrapPayload, GoogleChatListResponse, IssuePatch, MutateResponse, Mutation, Team, WorkflowState } from "../../shared/types";
 import {
+  applyRetry,
   buildChatMessage,
   classifyChatResponse,
   maskWebhookUrl,
@@ -68,6 +69,23 @@ test("送信済みの出来事は同じ内容の重複も 1 件ずつ取り除�
   const remaining = removeSentEvents(current, sending.events);
   expect(remaining?.events).toEqual([created, state]);
   expect(removeSentEvents(current, current.events)).toBeNull();
+});
+
+test("送信中に出来事が増えても再試行回数が進み、待機時間を確保する", () => {
+  const failed = { ...mergePending(null, batch, 1000, batchOptions, "failed"), attempts: 1 };
+  const current = mergePending(failed, { ...batch, events: [state] }, 1400, batchOptions, "current");
+  expect(applyRetry(current, failed, 32_000)).toEqual({ ...current, nextAt: 32_000, attempts: 2 });
+  const later = { ...current, nextAt: 40_000 };
+  expect(applyRetry(later, failed, 32_000)).toEqual({ ...later, attempts: 2 });
+  expect(applyRetry(failed, failed, 32_000)).toEqual({ ...failed, nextAt: 32_000, attempts: 2 });
+});
+
+test("再試行を使い切ると、失敗した分を取り除き残りを残す", () => {
+  const failed = { ...mergePending(null, batch, 1000, batchOptions, "failed"), attempts: 5 };
+  const current = mergePending(failed, { ...batch, events: [state] }, 1400, batchOptions, "current");
+  expect(applyRetry(current, failed, null)).toEqual({ ...current, events: [state], attempts: 0 });
+  expect(applyRetry({ ...current, events: [created] }, failed, null)).toBeNull();
+  expect(applyRetry(failed, failed, null)).toBeNull();
 });
 
 test("応答を分類し、再試行は 5 回で打ち切る", () => {

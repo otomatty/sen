@@ -88,6 +88,16 @@ export function removeSentEvents(current: PendingChat, sent: ChatEvent[]): Pendi
   return events.length ? { ...current, events, attempts: 0 } : null;
 }
 
+export function applyRetry(current: PendingChat, failed: PendingChat, retryAt: number | null): PendingChat | null {
+  const sameToken = current.token === failed.token;
+  if (retryAt === null) return sameToken ? null : removeSentEvents(current, failed.events);
+  return {
+    ...current,
+    attempts: failed.attempts + 1,
+    nextAt: sameToken ? retryAt : Math.max(current.nextAt, retryAt),
+  };
+}
+
 export function classifyChatResponse(status: number | null): "ok" | "retry" | "disable" {
   if (status !== null && status >= 200 && status < 300) return "ok";
   if (status === 400 || status === 401 || status === 403 || status === 404 || status === 410) return "disable";
