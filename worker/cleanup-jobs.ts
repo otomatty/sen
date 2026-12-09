@@ -35,7 +35,8 @@ export async function runCleanupJob(env: Env, job: CleanupJob): Promise<void> {
     if (!claimed) return;
 
     if (job.kind === "r2_workspace") {
-      if (files) await deleteWorkspaceFiles(files, job.target);
+      if (!files) throw new Error("R2 のバインディング FILES がありません");
+      await deleteWorkspaceFiles(files, job.target);
     } else if (await first(db, "SELECT 1 FROM workspaces WHERE id = ?", job.target)) {
       const lastSyncId = await writeChanges(db, job.target, JSON.parse(job.payload) as Change[]);
       await notifyRealtime(env, job.target, lastSyncId)
