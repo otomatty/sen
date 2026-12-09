@@ -5,6 +5,7 @@ import {
   applyRetry,
   buildChatMessage,
   classifyChatResponse,
+  DRAIN_BUDGET_MS,
   MAX_WAIT_MS,
   mergePending,
   nextRetryAt,
@@ -83,6 +84,7 @@ export class GoogleChatRunner {
   }
 
   private async drain(): Promise<void> {
+    const started = Date.now();
     const items = await this.storage.list<PendingChat>({ prefix: PREFIX });
     const now = Date.now();
     const due = [...items].filter(([, item]) => item.nextAt <= now)
@@ -91,10 +93,12 @@ export class GoogleChatRunner {
     if (!due.length) return;
 
     const db = await import("../db");
-    const migrated = db.ensureMigrated(this.env.DB);
+    let migrated: Promise<void> | undefined;
     for (const [key, item] of due) {
+      // 未処理の通知は期限を過ぎたまま残るため、次のアラームですぐに処理される。
+      if (Date.now() - started >= DRAIN_BUDGET_MS) break;
       try {
-        await migrated;
+        await (migrated ??= db.ensureMigrated(this.env.DB));
         await this.processOne(db, key, item, items);
       } catch (e) {
         console.error("Google Chat の通知処理に失敗しました", e instanceof Error ? e.name : "Error");

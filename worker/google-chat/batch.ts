@@ -5,6 +5,8 @@ export const MAX_WAIT_MS = 120_000;
 export const RETRY_MS = [30_000, 2 * 60_000, 10 * 60_000, 60 * 60_000, 6 * 60 * 60_000];
 export const MAX_MESSAGE_BYTES = 24_000;
 export const SEND_INTERVAL_MS = 1_100;
+// 1 回のアラームで送信を開始できる時間の上限。
+export const DRAIN_BUDGET_MS = 15_000;
 const MAX_PENDING_EVENTS = 50;
 const WEBHOOK_PATH = /^\/v1\/spaces\/([^/]+)\/messages$/;
 
