@@ -14,6 +14,17 @@ export function hasCommentDraft() {
   return writing.size > 0;
 }
 
+/** 書きかけとして数える。active でなくなったときと、外れたときに解除する */
+export function useCommentDraft(key: string, active: boolean) {
+  useEffect(() => {
+    if (!active) return;
+    writing.add(key);
+    return () => {
+      writing.delete(key);
+    };
+  }, [key, active]);
+}
+
 export function CommentComposer({ issueId }: { issueId: string }) {
   const [uploading, setUploading] = useState(false);
   const [markdown, setMarkdown] = useState("");
@@ -22,13 +33,7 @@ export function CommentComposer({ issueId }: { issueId: string }) {
   const members = useMembers();
   const [mention, setMention] = useState<{ q: string; from: number; to: number; active: number } | null>(null);
 
-  useEffect(() => {
-    if (isMarkdownBlank(markdown)) return;
-    writing.add(issueId);
-    return () => {
-      writing.delete(issueId);
-    };
-  }, [markdown, issueId]);
+  useCommentDraft(issueId, !isMarkdownBlank(markdown));
 
   const candidates = mention ? members.filter((m) => fuzzyMatch(`${m.name} ${m.email}`, mention.q)).slice(0, 6) : [];
 
