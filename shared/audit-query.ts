@@ -44,7 +44,7 @@ export function buildAuditQuery(filter: AuditFilter): { sql: string } {
   const conditions: string[] = [];
   if (workspace !== undefined) {
     if (typeof workspace !== "string" || !WORKSPACE.test(workspace)) throw new Error("ワークスペースの URL キーが不正です");
-    conditions.push(`w.url_key = '${workspace}'`);
+    conditions.push(`COALESCE(w.url_key, json_extract(wd.data, '$.urlKey')) = '${workspace}'`);
   }
   if (accountOnly) conditions.push("a.workspace_id IS NULL");
   if (actor !== undefined) {
@@ -82,7 +82,9 @@ export function buildAuditQuery(filter: AuditFilter): { sql: string } {
     conditions.push(`(a.created_at, a.id) < (${Number(cursor[1])}, '${cursor[2].toLowerCase()}')`);
   }
 
-  const sql = `SELECT a.*, w.name AS workspace_name, w.url_key AS workspace_url_key,
+  const sql = `SELECT a.*,
+    COALESCE(w.name, json_extract(wd.data, '$.name')) AS workspace_name,
+    COALESCE(w.url_key, json_extract(wd.data, '$.urlKey')) AS workspace_url_key,
     COALESCE(au.name, ad.name) AS actor_name, COALESCE(au.email, ad.email) AS actor_email,
     CASE
       WHEN a.actor_id IS NULL THEN NULL
@@ -101,6 +103,8 @@ export function buildAuditQuery(filter: AuditFilter): { sql: string } {
     END AS target_status
   FROM audit_logs a
   LEFT JOIN workspaces w ON w.id = a.workspace_id
+  -- 削除したワークスペースは、workspace.delete の記録に残した名前と URL キーで探せるようにする
+  LEFT JOIN audit_logs wd ON w.id IS NULL AND wd.workspace_id = a.workspace_id AND wd.action = 'workspace.delete'
   LEFT JOIN users au ON au.id = a.actor_id
   LEFT JOIN members am ON am.user_id = au.id AND am.workspace_id = a.workspace_id
   LEFT JOIN deleted_users ad ON ad.id = a.actor_id

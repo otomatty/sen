@@ -194,6 +194,10 @@ test("削除で担当・購読・リードが解除され、課題とコメン�
     const [workspaceDeleted] = await audit(other, { actor: userId, action: "workspace.delete" });
     expect(workspaceDeleted.workspace_id).toBe(ownId);
     expect(JSON.parse(workspaceDeleted.data)).toEqual({ name: ownName, urlKey: own, reason: "account_deleted" });
+    // 削除したワークスペースも、URL キーで記録を探せる
+    const ownHistory = await audit(other, { ws: own });
+    expect(ownHistory.map(({ action }) => action)).toEqual(expect.arrayContaining(["workspace.create", "account.delete", "workspace.delete"]));
+    for (const row of ownHistory) expect(row).toMatchObject({ workspace_id: ownId, workspace_name: ownName, workspace_url_key: own });
     const [left] = await audit(other, { ws: shared, actor: userId, action: "account.delete" });
     expect(JSON.parse(left.data)).toEqual({ outcome: "leave" });
     const [revoked] = await audit(other, { ws: pending, actor: userId, action: "invitation.revoke" });
