@@ -37,13 +37,13 @@ const DEFAULT_TEAM = { name: "デフォルト", key: "DEF", color: "#6470e8" } a
 /** 新しいワークスペースを作る。チーム「デフォルト」とラベルは常に作り、withSamples のときだけ使い方のサンプルを入れる */
 export async function createWorkspace(
   db: Db,
-  opts: { name: string; ownerId: string; urlKey?: string; withSamples: boolean },
+  opts: { name: string; ownerId: string; urlKey?: string; withSamples: boolean; extra?: (wsId: string) => D1PreparedStatement[] },
 ): Promise<{ id: string; urlKey: string }> {
   const now = Date.now();
   const wsId = crypto.randomUUID();
   const urlKey = await uniqueUrlKey(db, slugify(opts.urlKey ?? opts.name));
   // invite_code は使っていない列。NOT NULL UNIQUE のため値は入れ続ける（SQLite では UNIQUE 列を簡単に消せない）
-  await batch(db, [
+  await db.batch([
     stmt(
       db,
       "INSERT INTO workspaces (id, name, url_key, invite_code, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
@@ -55,6 +55,7 @@ export async function createWorkspace(
       now,
     ),
     stmt(db, "INSERT INTO members (workspace_id, user_id, role, created_at) VALUES (?, ?, 'admin', ?)", wsId, opts.ownerId, now),
+    ...(opts.extra?.(wsId) ?? []),
   ]);
 
   const teamId = crypto.randomUUID();

@@ -5,7 +5,7 @@ import {
 } from "lucide-react";
 import { Link, useLocation, useNavigate } from "react-router";
 import type { AccountDeletionPreview } from "../../../shared/types";
-import { canChangeAccount, deleteCurrentAccount, signInWithGoogle } from "../../app/session";
+import { canChangeAccount, deleteCurrentAccount, reauthenticateForDeletion } from "../../app/session";
 import { GoogleIcon } from "../../components/icons";
 import { Button, Modal, Spinner } from "../../components/ui";
 import { api, ApiError } from "../../lib/api";
@@ -102,11 +102,11 @@ export function DeleteAccountDialog({ onClose }: { onClose: () => void }) {
     const params = new URLSearchParams(search);
     params.set("delete", "1");
     try {
-      await signInWithGoogle({ callbackURL: `${pathname}?${params}${hash}`, errorCallbackURL: "/login" });
+      if (await reauthenticateForDeletion(`${pathname}?${params}${hash}`)) return;
     } catch (err) {
       setError((err as Error).message);
-      setBusy(false);
     }
+    setBusy(false);
   };
 
   const close = () => {

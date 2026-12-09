@@ -144,11 +144,13 @@ test("削除で担当・購読・リードが解除され、課題とコメン�
     const outgoing = await invite(page, shared, uniqueEmail());
     const before = await bootstrap(other, shared);
     const issueId = randomUUID();
+    const reassignedIssueId = randomUUID();
     const commentId = randomUUID();
     const projectId = randomUUID();
     await mutate(page, shared,
       { type: "user.update", args: { githubLogin } },
       { type: "issue.create", args: { id: issueId, teamId: before.teams[0].id, title: "残す課題", assigneeId: userId } },
+      { type: "issue.create", args: { id: reassignedIssueId, teamId: before.teams[0].id, title: "削除直前に担当が変わる課題", assigneeId: null } },
       { type: "issue.update", args: { id: issueId, patch: { subscriberIds: [before.me.id, userId] } } },
       { type: "comment.create", args: { id: commentId, issueId, body: "残すコメント" } },
       { type: "project.create", args: { id: projectId, name: "残すプロジェクト", leadId: userId } },
@@ -167,7 +169,15 @@ test("削除で担当・購読・リードが解除され、課題とコメン�
       op: "upsert", data: expect.objectContaining({ name, email, githubLogin }),
     }));
 
-    expect(await json(await deleteAccount(page, email.toUpperCase()))).toEqual({ ok: true });
+    expect(userId).toMatch(/^[0-9a-f-]+$/i);
+    // 削除 batch が始まってから、参照の解除より前に担当が変わる状況を再現する。
+    localD1(`CREATE TRIGGER assign_issue_during_account_deletion AFTER INSERT ON deleted_users
+      WHEN new.id = '${userId}' BEGIN UPDATE issues SET assignee_id = new.id WHERE id = '${reassignedIssueId}'; END;`);
+    try {
+      expect(await json(await deleteAccount(page, email.toUpperCase()))).toEqual({ ok: true });
+    } finally {
+      localD1("DROP TRIGGER assign_issue_during_account_deletion");
+    }
     expect((await me(page)).user).toBeNull();
     expect((await page.request.get("/api/me/deletion")).status()).toBe(401);
     expect((await other.request.get("/api/bootstrap", { params: { ws: own } })).status()).toBe(404);
@@ -183,6 +193,7 @@ test("削除で担当・購読・リードが解除され、課題とコメン�
     expect(await readSync(lastSyncId)).toEqual(expect.arrayContaining([
       expect.objectContaining({ entity: "user", entityId: userId, op: "delete" }),
       expect.objectContaining({ entity: "issue", entityId: issueId, op: "upsert", data: expect.objectContaining({ assigneeId: null }) }),
+      expect.objectContaining({ entity: "issue", entityId: reassignedIssueId, op: "upsert", data: expect.objectContaining({ assigneeId: null }) }),
       expect.objectContaining({ entity: "project", entityId: projectId, op: "upsert", data: expect.objectContaining({ leadId: null }) }),
     ]));
     expect(userChanges(await readSync(0))).toEqual([expect.objectContaining({ op: "delete", data: null })]);
@@ -512,6 +523,33 @@ test("削除 batch が 409 で取り消されても、同じセッションで�
   await remove.click();
   expect((await deleted).ok()).toBe(true);
   await expect.poll(async () => (await me(page)).user?.email).toBe(remaining);
+});
+
+test("削除後に同期ログを書き込めなくても、残ったアカウントに切り替わる", async ({ page, browser }) => {
+  const remaining = await devSignIn(page);
+  const email = await devSignIn(page);
+  const userId = (await me(page)).user!.id;
+  expect(userId).toMatch(/^[0-9a-f-]+$/i);
+  const context = await browser.newContext();
+  try {
+    const admin = await context.newPage();
+    await devSignIn(admin);
+    const ws = await createWorkspace(admin, "同期の書き込みに失敗するワークスペース");
+    await accept(page, (await invite(admin, ws, email)).link);
+
+    localD1(`CREATE TRIGGER reject_account_deletion_sync BEFORE INSERT ON sync_log
+      WHEN new.entity = 'user' AND new.entity_id = '${userId}' AND new.op = 'delete'
+      BEGIN SELECT RAISE(ABORT, 'test sync log write failed'); END;`);
+    try {
+      expect(await json(await deleteAccount(page, email))).toEqual({ ok: true });
+      expect((await me(page)).user?.email).toBe(remaining);
+      expect((await bootstrap(admin, ws)).users.map(({ id }) => id)).not.toContain(userId);
+    } finally {
+      localD1("DROP TRIGGER reject_account_deletion_sync");
+    }
+  } finally {
+    await context.close();
+  }
 });
 
 test("古いセッションでは再ログインの案内が出て削除できない", async ({ page }) => {

@@ -4,7 +4,7 @@ import { expect, test, type APIRequestContext, type Page } from "@playwright/tes
 import type { AuditAction } from "../../shared/audit";
 import { auditPage, buildAuditQuery } from "../../shared/audit-query";
 import type { InvitationCreateResponse, MutateResponse } from "../../shared/types";
-import { devSignIn, dismissWelcome, uniqueEmail } from "./helpers";
+import { devSignIn, dismissWelcome, inviteToken, uniqueEmail } from "./helpers";
 
 const CLIENT = { "x-sen-client": "1" };
 const WORKSPACE_NAME = "監査ログのテスト";
@@ -153,18 +153,50 @@ test("管理者の設定ナビゲーションに監査ログは表示されな�
   await expect(page.getByRole("link", { name: "監査ログ", exact: true })).toHaveCount(0);
 });
 
-test("運用 CLI でローカル D1 に記録した操作を読める", async ({ page }, testInfo) => {
+test("運用 CLI でローカル D1 に記録した操作を読める", async ({ page, browser }, testInfo) => {
   const { ws, actor } = await createWorkspace(page);
   const name = "CLI で確認するワークスペース";
   await rename(page.request, ws, name);
   const persist = testInfo.config.webServer?.env?.SEN_PERSIST_DIR;
   expect(persist).toBeTruthy();
-  const output = execFileSync("bun", [
-    "run", "audit-log", "--", "--json", "--workspace", ws, "--local", "--persist-to", persist!,
+  const cli = (...args: string[]) => execFileSync("bun", [
+    "run", "audit-log", "--", "--workspace", ws, "--local", "--persist-to", persist!, ...args,
   ], { encoding: "utf8", timeout: 30_000 });
+  const output = cli("--json");
   const { entries } = JSON.parse(output) as ReturnType<typeof auditPage>;
   expect(entries[0]).toMatchObject({ ...actor, action: "workspace.rename", workspace_url_key: ws });
   expect(JSON.parse(entries[0].data)).toEqual({ from: WORKSPACE_NAME, to: name });
+
+  const email = uniqueEmail("audit-cli-member");
+  const { link } = await invite(page.request, ws, email);
+  const context = await browser.newContext();
+  try {
+    const member = await context.newPage();
+    await devSignIn(member, { email, name: "CLI メンバー" });
+    const joined = await member.request.post(`/api/invite/${inviteToken(link)}/accept`, { headers: CLIENT, data: {} });
+    expect(joined.ok(), await joined.text()).toBeTruthy();
+    const [{ target_id: userId }] = (await list(page.request, ws, { action: "member.join" })).entries;
+    const removed = await page.request.post("/api/mutate", {
+      params: { ws }, headers: CLIENT,
+      data: { ops: [{ clientId: randomUUID(), mutation: { type: "member.remove", args: { userId } } }] },
+    });
+    expect(removed.ok(), await removed.text()).toBeTruthy();
+    expect(((await removed.json()) as MutateResponse).results[0]).toMatchObject({ ok: true });
+
+    const text = cli("--since", "24h", "--until", "0h", "--limit", "1");
+    expect(text).toContain(` | CLI メンバー <${email}> [退出] | `);
+    const next = text.trimEnd().split("\n").at(-1)!;
+    expect(next).not.toContain("24h");
+    expect(next).not.toContain("0h");
+    const bounds = next.match(/--(?:since|until)=-?\d+/g) ?? [];
+    expect(bounds).toHaveLength(2);
+    const cursor = next.match(/--before (\S+)$/)?.[1];
+    expect(cursor).toBeTruthy();
+    const second = JSON.parse(cli("--json", ...bounds, "--limit", "1", "--before", cursor!)) as ReturnType<typeof auditPage>;
+    expect(second.entries[0]).toMatchObject({ action: "member.join", target_id: userId });
+  } finally {
+    await context.close();
+  }
 });
 
 test("監査ログの検索条件を検証し、単一の SELECT を組み立てる", () => {

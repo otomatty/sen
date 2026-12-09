@@ -20,7 +20,7 @@ import type {
   Role,
 } from "../shared/types";
 import { getSession, randomToken } from "./auth";
-import { auditStatement, recordInvitationRevocations, requestIp } from "./audit";
+import { auditStatement, invitationRevocationAuditStatement, requestIp } from "./audit";
 import { all, first, stmt } from "./db";
 import { sendInvitationEmail, emailEnabled } from "./email";
 import type { AppEnv } from "./env";
@@ -94,17 +94,14 @@ async function readJson<T>(c: Context): Promise<T> {
 /** 同じアドレスへの未承諾の招待を取り消す（再送は作り直す） */
 async function revokePending(c: Context<AppEnv>, workspaceId: string, email: string, now: number) {
   const db = c.env.DB;
-  const revoked = await all<{ id: string; email: string }>(
-    db,
-    `UPDATE invitations SET revoked_at = ? WHERE workspace_id = ? AND email = ?
-     AND accepted_at IS NULL AND revoked_at IS NULL RETURNING id, email`,
-    now,
-    workspaceId,
-    email,
-  );
-  await recordInvitationRevocations(db, revoked, {
-    workspaceId, actorId: c.get("user").id, ip: requestIp(c), now,
-  }, "replaced");
+  const where = "workspace_id = ? AND email = ?";
+  const params = [workspaceId, email];
+  await db.batch([
+    invitationRevocationAuditStatement(db, where, params, {
+      workspaceId, actorId: c.get("user").id, ip: requestIp(c), now,
+    }, "replaced"),
+    stmt(db, `UPDATE invitations SET revoked_at = ? WHERE ${where} AND accepted_at IS NULL AND revoked_at IS NULL`, now, ...params),
+  ]);
 }
 
 /** 有効な未承諾の招待の数。emails を渡したときは、そのアドレス宛てのものだけ数える */

@@ -13,8 +13,8 @@ const HELP = `使い方
   --account-only            アカウント単位の操作だけを表示
   --actor <UUID|email>      実行した人を指定
   --action <操作>           例 member.remove
-  --since <7d|24h|日付>     開始日時を含める（YYYY-MM-DD は日本時間の 0 時）
-  --until <7d|24h|日付>     終了日時を含めない（YYYY-MM-DD は日本時間の 0 時）
+  --since <7d|24h|日付|ミリ秒>  開始日時を含める（YYYY-MM-DD は日本時間の 0 時）
+  --until <7d|24h|日付|ミリ秒>  終了日時を含めない（YYYY-MM-DD は日本時間の 0 時）
   --limit <1〜500>          既定は 100 件
   --before <カーソル>       前の結果の続きを表示
   --json                    JSON で表示
@@ -22,6 +22,7 @@ const HELP = `使い方
 
 function parseTime(value: string | undefined, option: string, now: number): number | undefined {
   if (value === undefined) return undefined;
+  if (/^-?\d+$/.test(value) && Number.isSafeInteger(Number(value))) return Number(value);
   const relative = /^(\d+)([dh])$/.exec(value);
   if (relative) {
     const offset = Number(relative[1]) * (relative[2] === "d" ? 86_400_000 : 3_600_000);
@@ -33,7 +34,7 @@ function parseTime(value: string | undefined, option: string, now: number): numb
       return midnight - 9 * 3_600_000;
     }
   }
-  throw new Error(`${option} は 7d、24h または YYYY-MM-DD の形式で指定してください`);
+  throw new Error(`${option} は 7d、24h、YYYY-MM-DD またはミリ秒の整数で指定してください`);
 }
 
 const statusSuffix: Record<AuditPersonStatus, string> = {
@@ -43,12 +44,22 @@ const jst = new Intl.DateTimeFormat("ja-JP", {
   timeZone: "Asia/Tokyo", dateStyle: "short", timeStyle: "medium", hourCycle: "h23",
 });
 
+function formatPerson(id: string, name: string | null, email: string | null, status: AuditPersonStatus | null) {
+  const person = [name, email && `<${email}>`].filter(Boolean).join(" ");
+  return (person || id) + statusSuffix[status ?? "purged"];
+}
+
 function printEntry(row: AuditRow) {
-  const person = [row.actor_name, row.actor_email && `<${row.actor_email}>`].filter(Boolean).join(" ");
-  const actor = row.actor_id === null ? "システム" : (person || row.actor_id) + statusSuffix[row.actor_status ?? "purged"];
+  const actor = row.actor_id === null ? "システム" : formatPerson(row.actor_id, row.actor_name, row.actor_email, row.actor_status);
+  let target = "—";
+  if (row.target_id) {
+    target = row.target_type === "user"
+      ? formatPerson(row.target_id, row.target_name, row.target_email, row.target_status)
+      : `${row.target_type ?? "—"}:${row.target_id}`;
+  }
   const workspace = row.workspace_name ?? row.workspace_id ?? "アカウント";
   console.log([
-    jst.format(row.created_at), workspace, actor, AUDIT_ACTION_LABELS[row.action] ?? row.action,
+    jst.format(row.created_at), workspace, actor, AUDIT_ACTION_LABELS[row.action] ?? row.action, target,
     JSON.stringify(JSON.parse(row.data)), row.via ?? "—", row.ip_address ?? "—",
   ].map((value) => value.replace(/[\r\n\t]/g, " ")).join(" | "));
 }
@@ -74,11 +85,12 @@ function main() {
   if (persist !== undefined && (!values.local || !persist.trim())) throw new Error("--persist-to は --local と一緒にディレクトリを指定してください");
 
   const now = Date.now();
+  const since = parseTime(values.since, "--since", now);
+  const until = parseTime(values.until, "--until", now);
   const limit = values.limit === undefined ? undefined : /^\d+$/.test(values.limit) ? Number(values.limit) : NaN;
   const { sql } = buildAuditQuery({
     workspace: values.workspace, accountOnly: values["account-only"], actor: values.actor,
-    action: values.action as AuditAction | undefined, since: parseTime(values.since, "--since", now),
-    until: parseTime(values.until, "--until", now), limit, before: values.before,
+    action: values.action as AuditAction | undefined, since, until, limit, before: values.before,
   });
   const connection = values.remote ? ["--remote"] : ["--local"];
   if (persist !== undefined) connection.push("--persist-to", resolve(persist));
@@ -100,7 +112,19 @@ function main() {
     console.log(JSON.stringify(page, null, 2));
   } else {
     for (const row of page.entries) printEntry(row);
-    if (page.nextCursor) console.log(`続きは --before ${page.nextCursor} を指定してください。`);
+    if (page.nextCursor) {
+      const next = ["bun", "run", "audit-log", "--", ...connection];
+      if (values.workspace !== undefined) next.push("--workspace", values.workspace);
+      if (values["account-only"]) next.push("--account-only");
+      if (values.actor !== undefined) next.push("--actor", values.actor);
+      if (values.action !== undefined) next.push("--action", values.action);
+      if (since !== undefined) next.push(`--since=${since}`);
+      if (until !== undefined) next.push(`--until=${until}`);
+      if (limit !== undefined) next.push("--limit", String(limit));
+      next.push("--before", page.nextCursor);
+      console.log("続きは次のコマンドで表示できます。");
+      console.log(next.map((arg) => /^[\w@%+=:,./-]+$/.test(arg) ? arg : `'${arg.replaceAll("'", "'\\''")}'`).join(" "));
+    }
   }
 }
 

@@ -448,6 +448,19 @@ export async function addAccount() {
   }
 }
 
+/** 下書きと同期を確かめ、削除のために Google でログインし直す */
+export async function reauthenticateForDeletion(callbackURL: string): Promise<boolean> {
+  const release = await prepareAccountChange("Google のログインへ移ります…");
+  if (!release) return false;
+  try {
+    await signInWithGoogle({ callbackURL, errorCallbackURL: "/login" });
+  } catch (e) {
+    release();
+    throw e;
+  }
+  return true;
+}
+
 async function endCurrentAccount(action: "ログアウト" | "アカウントを削除", request: () => Promise<unknown>): Promise<boolean> {
   const release = await prepareAccountChange(`${action}しています…`, action);
   if (!release) return false;

@@ -12,7 +12,7 @@ import {
   parseAllowedDomains,
 } from "../shared/domains";
 import type { ActivityType, IssueRelation, Me, Mutation, NotificationType, RelationType, Role, StateType } from "../shared/types";
-import { auditStatement, recordInvitationRevocations } from "./audit";
+import { auditStatement, invitationRevocationAuditStatement } from "./audit";
 import { all, first, run, stmt, batch } from "./db";
 import type { WorkspaceRow } from "./env";
 import type { Change } from "./sync";
@@ -1192,21 +1192,19 @@ export async function applyMutation(ctx: MutationCtx, m: Mutation): Promise<void
         ws.id,
       ) : [];
       const restricted = pending.filter((inv) => !isEmailAllowed(inv.email, domains)).map((inv) => inv.id);
+      const revokeWhere = "id IN (SELECT value FROM json_each(?))";
+      const revokeParams = [JSON.stringify(restricted)];
       const auditContext = { workspaceId: ws.id, actorId: user.id, via: ctx.via, ip: ctx.ip, now };
-      const results = await db.batch<{ id: string; email: string }>([
+      await db.batch([
         stmt(db, "UPDATE workspaces SET allowed_domains = ?, updated_at = ? WHERE id = ?", to, now, ws.id),
         ...(previous && JSON.stringify(from) !== to ? [auditStatement(db, {
           ...auditContext, action: "workspace.allowed_domains", data: { from, to: domains },
         }, true)] : []),
-        ...(restricted.length ? [stmt(db,
-          `UPDATE invitations SET revoked_at = ? WHERE id IN (SELECT value FROM json_each(?))
-           AND accepted_at IS NULL AND revoked_at IS NULL RETURNING id, email`,
-          now, JSON.stringify(restricted),
-        )] : []),
+        ...(restricted.length ? [
+          invitationRevocationAuditStatement(db, revokeWhere, revokeParams, auditContext, "domain_restricted"),
+          stmt(db, `UPDATE invitations SET revoked_at = ? WHERE ${revokeWhere} AND accepted_at IS NULL AND revoked_at IS NULL`, now, ...revokeParams),
+        ] : []),
       ]);
-      if (restricted.length) {
-        await recordInvitationRevocations(db, results.at(-1)?.results ?? [], auditContext, "domain_restricted");
-      }
       ws.allowed_domains = to;
       touch(ctx, "workspace", ws.id);
       return;
@@ -1316,7 +1314,9 @@ export async function applyMutation(ctx: MutationCtx, m: Mutation): Promise<void
         stmt(db, "SELECT client_name AS name FROM oauth_grants WHERE workspace_id = ? AND user_id = ? ORDER BY client_name", ws.id, uid),
       ]);
       const auditContext = { workspaceId: ws.id, actorId: user.id, via: ctx.via, ip: ctx.ip, now };
-      const results = await db.batch<{ id: string; email: string }>([
+      const revokeWhere = "workspace_id = ? AND email = ?";
+      const revokeParams = removed ? [ws.id, normalizeEmail(removed.email)] : null;
+      await db.batch([
         stmt(db, "DELETE FROM members WHERE workspace_id = ? AND user_id = ?", ws.id, uid),
         auditStatement(db, {
           ...auditContext, action: "member.remove", targetType: "user", targetId: uid,
@@ -1329,15 +1329,11 @@ export async function applyMutation(ctx: MutationCtx, m: Mutation): Promise<void
         db.prepare("DELETE FROM oauth_grants WHERE workspace_id = ? AND user_id = ?").bind(ws.id, uid),
         db.prepare("DELETE FROM oauth_codes WHERE workspace_id = ? AND user_id = ?").bind(ws.id, uid),
         // 外した人あての、まだ使われていない招待も取り消す
-        ...(removed ? [stmt(db,
-          `UPDATE invitations SET revoked_at = ? WHERE workspace_id = ? AND email = ?
-           AND accepted_at IS NULL AND revoked_at IS NULL RETURNING id, email`,
-          now, ws.id, normalizeEmail(removed.email),
-        )] : []),
+        ...(revokeParams ? [
+          invitationRevocationAuditStatement(db, revokeWhere, revokeParams, auditContext, "member_removed"),
+          stmt(db, `UPDATE invitations SET revoked_at = ? WHERE ${revokeWhere} AND accepted_at IS NULL AND revoked_at IS NULL`, now, ...revokeParams),
+        ] : []),
       ]);
-      if (removed) {
-        await recordInvitationRevocations(db, results.at(-1)?.results ?? [], auditContext, "member_removed");
-      }
       const assigned = await all<Row>(
         db,
         "SELECT id FROM issues WHERE workspace_id = ? AND assignee_id = ?",
