@@ -16,6 +16,7 @@ import type {
 } from "../shared/types";
 import { isEmailAllowed, parseAllowedDomains } from "../shared/domains";
 import { workspaceAccess } from "./access";
+import { listAuditLogs, recordAudit, requestIp } from "./audit";
 import { MAX_ACCOUNTS, forwardCookies, getAuth, getSession, getSessionUser, isGoogleConfigured } from "./auth";
 import { all, ensureMigrated, first, run } from "./db";
 import type { AppEnv, WorkspaceRow } from "./env";
@@ -290,8 +291,11 @@ export function createApp() {
     // どのワークスペースにも所属していない＝初回。画面側（NewWorkspacePage の firstTime）と同じ条件
     const member = await first<{ x: number }>(c.env.DB, "SELECT 1 AS x FROM members WHERE user_id = ? LIMIT 1", user.id);
     const ws = await createWorkspace(c.env.DB, { name, ownerId: user.id, withSamples: !member });
+    await recordAudit(c.env.DB, { workspaceId: ws.id, actorId: user.id, action: "workspace.create", ip: requestIp(c) });
     return c.json({ ok: true, workspaceKey: ws.urlKey });
   });
+
+  app.get("/audit-logs", requireUser, requireWorkspace, listAuditLogs);
 
   // ---------------- 招待（メール指定。管理者だけが発行・再送・取り消しできる） ----------------
   app.get("/invitations", requireUser, requireWorkspace, listInvitations);
@@ -399,6 +403,7 @@ export function createApp() {
       ws: c.get("workspace"),
       user: c.get("user"),
       role: c.get("role"),
+      ip: requestIp(c),
       now: Date.now(),
       changes: [],
     };
@@ -433,18 +438,32 @@ export function createApp() {
 
   app.post("/tokens", requireUser, requireWorkspace, async (c) => {
     const req = await readJson<ApiTokenCreateRequest>(c);
+    const workspaceId = c.get("workspace").id;
+    const userId = c.get("user").id;
+    const now = Date.now();
     const { summary, secret } = await createToken(c.env.DB, {
-      workspaceId: c.get("workspace").id,
-      userId: c.get("user").id,
+      workspaceId,
+      userId,
       req,
-      now: Date.now(),
+      now,
+    });
+    await recordAudit(c.env.DB, {
+      workspaceId, actorId: userId, action: "api_token.create", targetType: "api_token", targetId: summary.id,
+      data: { name: summary.name }, ip: requestIp(c), now,
     });
     const body: ApiTokenCreateResponse = { token: summary, secret, mcpUrl: `${publicOrigin(c)}/api/mcp` };
     return c.json(body);
   });
 
   app.delete("/tokens/:id", requireUser, requireWorkspace, async (c) => {
-    await deleteToken(c.env.DB, c.get("workspace").id, c.get("user").id, c.req.param("id"));
+    const workspaceId = c.get("workspace").id;
+    const userId = c.get("user").id;
+    const id = c.req.param("id");
+    const { name } = await deleteToken(c.env.DB, workspaceId, userId, id);
+    await recordAudit(c.env.DB, {
+      workspaceId, actorId: userId, action: "api_token.delete", targetType: "api_token", targetId: id,
+      data: { name }, ip: requestIp(c),
+    });
     return c.json({ ok: true });
   });
 
@@ -468,18 +487,18 @@ export function createApp() {
 
   app.post("/github/repos", requireUser, requireWorkspace, async (c) => {
     const body = await readJson<{ teamId?: unknown; repo?: unknown }>(c);
-    const repo = await linkGitHubRepo(c.env, c.get("workspace"), c.get("user").id, c.get("role"), publicOrigin(c), body);
+    const repo = await linkGitHubRepo(c.env, c.get("workspace"), c.get("user").id, c.get("role"), publicOrigin(c), body, requestIp(c));
     return c.json({ repo });
   });
 
   app.patch("/github/repos/:teamId", requireUser, requireWorkspace, async (c) => {
     const patch = await readJson<GitHubRepoPatch>(c);
-    const repo = await updateGitHubRepo(c.env, c.get("workspace"), c.get("role"), c.req.param("teamId"), patch);
+    const repo = await updateGitHubRepo(c.env, c.get("workspace"), c.get("role"), c.req.param("teamId"), patch, c.get("user").id, requestIp(c));
     return c.json({ repo });
   });
 
   app.delete("/github/repos/:teamId", requireUser, requireWorkspace, async (c) => {
-    await unlinkGitHubRepo(c.env, c.get("workspace"), c.get("role"), c.req.param("teamId"));
+    await unlinkGitHubRepo(c.env, c.get("workspace"), c.get("role"), c.req.param("teamId"), c.get("user").id, requestIp(c));
     return c.json({ ok: true });
   });
 

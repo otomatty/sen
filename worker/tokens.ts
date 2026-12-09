@@ -163,16 +163,16 @@ export async function createToken(
 }
 
 /** 自分のトークンだけ削除できる */
-export async function deleteToken(db: D1Database, workspaceId: string, userId: string, id: string): Promise<void> {
-  const row = await first<{ id: string }>(
+export async function deleteToken(db: D1Database, workspaceId: string, userId: string, id: string): Promise<{ name: string }> {
+  const row = await first<{ name: string }>(
     db,
-    "SELECT id FROM api_tokens WHERE id = ? AND workspace_id = ? AND user_id = ?",
+    "DELETE FROM api_tokens WHERE id = ? AND workspace_id = ? AND user_id = ? RETURNING name",
     id,
     workspaceId,
     userId,
   );
   if (!row) throw new MutationError("トークンが見つかりません", 404);
-  await run(db, "DELETE FROM api_tokens WHERE id = ? AND workspace_id = ? AND user_id = ?", id, workspaceId, userId);
+  return row;
 }
 
 interface AuthRow {

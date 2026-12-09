@@ -20,6 +20,7 @@ import type {
   Role,
 } from "../shared/types";
 import { getSession, randomToken } from "./auth";
+import { auditStatement, recordAudit, requestIp } from "./audit";
 import { all, first, run } from "./db";
 import { sendInvitationEmail, emailEnabled } from "./email";
 import type { AppEnv } from "./env";
@@ -122,7 +123,7 @@ async function countOpenInvitations(
 }
 
 /** 招待を 1 件作る。メールを送れたときは email_sent_at が入っている。リンクはこの戻り値にだけ載る */
-async function issueInvitation(c: Context<AppEnv>, email: string, role: Role): Promise<InvitationIssued> {
+async function issueInvitation(c: Context<AppEnv>, email: string, role: Role, resend = false): Promise<InvitationIssued> {
   const db = c.env.DB;
   const ws = c.get("workspace");
   const user = c.get("user");
@@ -143,6 +144,10 @@ async function issueInvitation(c: Context<AppEnv>, email: string, role: Role): P
     createdAt,
     expiresAt,
   );
+  await recordAudit(db, {
+    workspaceId: ws.id, actorId: user.id, action: resend ? "invitation.resend" : "invitation.create",
+    targetType: "invitation", targetId: id, data: resend ? { email } : { email, role }, ip: requestIp(c), now: createdAt,
+  });
   const origin = publicOrigin(c);
   const link = `${origin}/invite/${token}`;
   const sent = await sendInvitationEmail(c.env, db, ws.id, {
@@ -279,21 +284,27 @@ export async function resendInvitation(c: Context<AppEnv>) {
     return err(c, `未承諾の招待は${MAX_PENDING}件までです`);
   }
   await revokePending(c.env.DB, ws.id, row.email, now);
-  return c.json(await issueInvitation(c, row.email, asRole(row.role)));
+  return c.json(await issueInvitation(c, row.email, asRole(row.role), true));
 }
 
 export async function deleteInvitation(c: Context<AppEnv>) {
   const denied = requireAdmin(c);
   if (denied) return denied;
   const ws = c.get("workspace");
-  const row = await first<{ id: string }>(
+  const now = Date.now();
+  const row = await first<{ id: string; email: string }>(
     c.env.DB,
-    "SELECT id FROM invitations WHERE id = ? AND workspace_id = ? AND accepted_at IS NULL AND revoked_at IS NULL",
+    `UPDATE invitations SET revoked_at = ? WHERE id = ? AND workspace_id = ?
+     AND accepted_at IS NULL AND revoked_at IS NULL RETURNING id, email`,
+    now,
     routeParam(c, "id"),
     ws.id,
   );
   if (!row) return err(c, "招待が見つかりません", 404);
-  await run(c.env.DB, "UPDATE invitations SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL", Date.now(), row.id);
+  await recordAudit(c.env.DB, {
+    workspaceId: ws.id, actorId: c.get("user").id, action: "invitation.revoke", targetType: "invitation",
+    targetId: row.id, data: { email: row.email }, ip: requestIp(c), now,
+  });
   return c.json({ ok: true });
 }
 
@@ -338,14 +349,20 @@ async function acceptInvitation(c: Context<AppEnv>, row: InviteRow | null) {
   }
   const domains = parseAllowedDomains(row.allowed_domains);
   if (!isEmailAllowed(user.email, domains)) return err(c, domainMessage(domains), 403);
-  const [updated] = await c.env.DB.batch([
-    c.env.DB.prepare(
+  const db = c.env.DB;
+  const role = asRole(row.role);
+  const [updated] = await db.batch([
+    db.prepare(
       "UPDATE invitations SET accepted_at = ?, accepted_by = ? WHERE id = ? AND accepted_at IS NULL AND revoked_at IS NULL AND expires_at > ?",
     ).bind(now, user.id, row.id, now),
-    c.env.DB.prepare(
+    db.prepare(
       `INSERT OR IGNORE INTO members (workspace_id, user_id, role, created_at)
        SELECT ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM invitations WHERE id = ? AND accepted_by = ? AND accepted_at = ?)`,
-    ).bind(row.workspace_id, user.id, asRole(row.role), now, row.id, user.id, now),
+    ).bind(row.workspace_id, user.id, role, now, row.id, user.id, now),
+    auditStatement(db, {
+      workspaceId: row.workspace_id, actorId: user.id, action: "member.join", targetType: "user", targetId: user.id,
+      data: { role, invitationId: row.id }, ip: requestIp(c), now,
+    }, true),
   ]);
   if (updated.meta.changes === 0) return err(c, INVALID_INVITE, 404);
   const last = await writeChanges(c.env.DB, row.workspace_id, [{ entity: "user", entityId: user.id, op: "upsert" }]);

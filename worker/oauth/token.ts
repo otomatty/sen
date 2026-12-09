@@ -1,5 +1,6 @@
 import type { Context } from "hono";
 import type { ApiTokenScope } from "../../shared/types";
+import { auditStatement, requestIp } from "../audit";
 import { randomToken } from "../auth";
 import { first, stmt } from "../db";
 import type { AppEnv } from "../env";
@@ -98,6 +99,10 @@ export async function issueToken(c: Context<AppEnv>): Promise<Response> {
       stmt(db, "UPDATE oauth_codes SET used_at = ?, grant_id = ? WHERE code_hash = ? AND used_at IS NULL", now, id, code.code_hash),
       stmt(db, `INSERT INTO oauth_grants (id, client_id, workspace_id, user_id, scope, client_name, refresh_hash, prev_refresh_hash, refresh_expires_at, created_at, last_used_at)
         SELECT ?, client_id, workspace_id, user_id, scope, ?, ?, NULL, ?, ?, NULL FROM oauth_codes WHERE code_hash = ? AND grant_id = ?`, id, client.name, await hashToken(refresh), now + REFRESH_LIFETIME, now, code.code_hash, id),
+      auditStatement(db, {
+        workspaceId: code.workspace_id, actorId: code.user_id, action: "ai_connection.create",
+        targetType: "oauth_grant", targetId: id, data: { clientName: client.name }, ip: requestIp(c), now,
+      }, true),
       stmt(db, "INSERT INTO oauth_access_tokens (token_hash, grant_id, expires_at) SELECT ?, id, ? FROM oauth_grants WHERE id = ?", await hashToken(access), now + 3_600_000, id),
     ]);
     if (!results[0].meta.changes) {
