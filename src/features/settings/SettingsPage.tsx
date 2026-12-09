@@ -32,6 +32,7 @@ import { applyUpdate, installApp, isIOS, usePWA } from "../../app/pwa";
 import type { Me } from "../../../shared/types";
 import { AiSettings } from "./AiSettings";
 import { GitHubSection } from "./GitHubSettings";
+import { GoogleChatSection } from "./GoogleChatSettings";
 import { Field, Section } from "./parts";
 import { MembersSettings } from "./MembersSettings";
 
@@ -472,6 +473,7 @@ function TeamSettings({ teamId }: { teamId: string }) {
           </Button>
         </div>
       </Section>
+      <GoogleChatSection teamId={team.id} />
     </>
   );
 }

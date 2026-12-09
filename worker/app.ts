@@ -61,6 +61,8 @@ import { scheduleGitHubSync, isGitHubTarget } from "./github/config";
 import { handleGitHubWebhook } from "./github/webhook";
 import { requestGitHubIssueOp, requestWorkspaceGitHubReconcile } from "./github/issues";
 import { linkGitHubRepo, readGitHubStatus, unlinkGitHubRepo, updateGitHubRepo } from "./github/repos";
+import { scheduleGoogleChat } from "./google-chat/schedule";
+import { googleChatSettings } from "./google-chat/settings";
 
 function err(c: Context, message: string, status = 400) {
   return c.json({ error: message }, status as 400);
@@ -420,6 +422,7 @@ export function createApp() {
     if (ctx.changes.length) {
       c.executionCtx?.waitUntil?.(notifyRealtime(c.env, ctx.ws.id, lastSyncId));
       c.executionCtx?.waitUntil?.(scheduleGitHubSync(c.env, ctx.ws, ctx.changes, null));
+      c.executionCtx?.waitUntil?.(scheduleGoogleChat(c.env, ctx.ws, ctx.changes));
     }
     return c.json({ results, lastSyncId } satisfies MutateResponse);
   });
@@ -461,6 +464,7 @@ export function createApp() {
 
   // ---------------- GitHub 連携 ----------------
   app.post("/github/webhook", (c) => handleGitHubWebhook(c.req.raw, c.env));
+  app.route("/google-chat", googleChatSettings(requireUser, requireWorkspace));
 
   app.get("/github/status", requireUser, requireWorkspace, async (c) => {
     return c.json(await readGitHubStatus(c.env, c.get("workspace"), publicOrigin(c)));

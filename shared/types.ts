@@ -202,6 +202,28 @@ export interface Comment {
   githubAuthor?: string | null;
 }
 
+export type GoogleChatEventKind = "created" | "state" | "assignee" | "comment" | "urgent";
+
+export interface GoogleChatHook {
+  teamId: string;
+  urlTail: string;
+  events: GoogleChatEventKind[];
+  lastSentAt: number | null;
+  lastError: string | null;
+  lastErrorAt: number | null;
+  disabled: boolean;
+  updatedAt: number;
+}
+
+export interface GoogleChatListResponse {
+  hooks: GoogleChatHook[];
+}
+
+export interface GoogleChatSaveRequest {
+  url?: string;
+  events?: GoogleChatEventKind[];
+}
+
 export type ActivityType =
   | "created"
   | "state"

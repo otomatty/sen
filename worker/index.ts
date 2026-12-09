@@ -7,6 +7,7 @@ import { handleWellKnown } from "./oauth/metadata";
 import { cleanupOAuth } from "./oauth/grants";
 import { requestGitHubReconcile } from "./github/issues";
 import { GitHubSyncRunner } from "./github/runner";
+import { GoogleChatRunner } from "./google-chat/runner";
 
 const app = createApp();
 
@@ -81,18 +82,22 @@ export default {
  */
 export class WorkspaceRealtime extends DurableObject<Env> {
   private github: GitHubSyncRunner;
+  private chat: GoogleChatRunner;
   private alarmChain: Promise<void> = Promise.resolve();
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     const signal = () => this.syncAlarm();
     this.github = new GitHubSyncRunner(ctx.storage, env, signal);
+    this.chat = new GoogleChatRunner(ctx.storage, env, signal);
     this.ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
   }
 
   async fetch(request: Request): Promise<Response> {
     const github = await this.github.handle(request);
     if (github) return github;
+    const chat = await this.chat.handle(request);
+    if (chat) return chat;
     const url = new URL(request.url);
     if (url.pathname === "/notify" && request.method === "POST") {
       const { lastSyncId } = (await request.json()) as { lastSyncId: number };
@@ -116,17 +121,24 @@ export class WorkspaceRealtime extends DurableObject<Env> {
   }
 
   /**
-   * GitHub の順番待ちの時刻になると呼ばれる。
+   * GitHub または Google Chat の順番待ちの時刻になると呼ばれる。
    * 以前のスプレッドシート連携が残した状態（キー "sheets"）があれば消す。シートの次の予約はしない。
-   * そのあと、GitHub の順番待ちを処理し、次のアラームを GitHub の nextAt に合わせる。
+   * それぞれの順番待ちを処理し、次のアラームを早い方の時刻に合わせる。
    */
   async alarm() {
     await this.ctx.storage.delete("sheets");
-    await this.github.alarm();
+    await Promise.all([
+      this.github.alarm().catch((e) => {
+        console.error("GitHub のアラーム処理に失敗しました", e instanceof Error ? e.name : "Error");
+      }),
+      this.chat.alarm().catch((e) => {
+        console.error("Google Chat のアラーム処理に失敗しました", e instanceof Error ? e.name : "Error");
+      }),
+    ]);
     await this.syncAlarm();
   }
 
-  /** GitHub の次の時刻にアラームを合わせる */
+  /** 順番待ちのいちばん早い時刻にアラームを合わせる */
   private syncAlarm(): Promise<void> {
     const run = this.alarmChain.then(() => this.writeAlarm(), () => this.writeAlarm());
     this.alarmChain = run.then(
@@ -137,7 +149,8 @@ export class WorkspaceRealtime extends DurableObject<Env> {
   }
 
   private async writeAlarm(): Promise<void> {
-    const next = await this.github.nextAt();
+    const [github, chat] = await Promise.all([this.github.nextAt(), this.chat.nextAt()]);
+    const next = github == null ? chat : chat == null ? github : Math.min(github, chat);
     if (next == null) {
       await this.ctx.storage.deleteAlarm();
       return;
