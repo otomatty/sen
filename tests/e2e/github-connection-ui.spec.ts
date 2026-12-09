@@ -273,6 +273,33 @@ test.describe.serial("GitHub 連携の接続の画面", () => {
     await page.close();
   });
 
+  test("開いたままのあいだに接続が invalid になっても、タブが見えるようになると帯が出る", async () => {
+    const put = await admin.request.put("/api/github/connection", { params: { ws }, headers: CLIENT, data: { token: T3, owner: "acme", expiresAt: null } });
+    expect(put.ok(), await put.text()).toBeTruthy();
+    // 同期が GitHub を呼ぶよう、リポジトリを連携しておく
+    const linked = await admin.request.post("/api/github/repos", { params: { ws }, headers: CLIENT, data: { teamId, repo: "acme/ui-widgets" } });
+    expect(linked.ok(), await linked.text()).toBeTruthy();
+    const page = await admin.context().newPage();
+    await page.clock.install({ time: new Date() });
+    await page.goto(`/${ws}/settings/workspace`);
+    await dismissWelcome(page);
+    await expect(page.getByTestId("github-connection-active")).toBeVisible();
+    await expect(page.getByTestId("github-connection-banner")).toHaveCount(0);
+    // サーバー側で接続を invalid にする（ページは読み直さない）
+    githubMock.validTokens.delete(T3);
+    await createIssue("止まる課題 2");
+    await expect.poll(async () => (await connection()).status, { timeout: 20_000 }).toBe("invalid");
+    // 60 秒の間引きより前は、読み直さない
+    await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+    await page.waitForTimeout(500);
+    await expect(page.getByTestId("github-connection-banner")).toHaveCount(0);
+    // 時計を進めてから見えるようになったことにすると、帯が出る
+    await page.clock.fastForward(61_000);
+    await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+    await expect(page.getByTestId("github-connection-banner")).toContainText("同期を止めています");
+    await page.close();
+  });
+
   async function connection(): Promise<GitHubConnection> {
     const res = await admin.request.get("/api/github/connection", { params: { ws } });
     expect(res.ok(), await res.text()).toBeTruthy();

@@ -11,6 +11,11 @@ export function useGitHubBannerKind(ws: string | undefined): "invalid" | "expiri
   return kind === "invalid" || kind === "expiring" ? kind : null;
 }
 
+/** 見えるようになったとき・フォーカスが戻ったときの読み直しの最短間隔 */
+const GITHUB_RELOAD_MIN_INTERVAL_MS = 60_000;
+/** 開いているあいだの読み直しの間隔 */
+const GITHUB_RELOAD_INTERVAL_MS = 5 * 60_000;
+
 /** ワークスペースを開いたとき、管理者なら接続の状態を取る（管理者でなければ呼ばない） */
 export function useLoadGitHubConnection(ws: string | undefined, ready: boolean) {
   const admin = useIsAdmin();
@@ -22,7 +27,25 @@ export function useLoadGitHubConnection(ws: string | undefined, ready: boolean) 
       clear();
       return;
     }
+    let last = Date.now();
     void load(ws);
+    // 開いたままのあいだにトークンが無効・期限切れになっても気づけるよう、見えるようになったとき・フォーカスが戻ったとき・5 分ごとに読み直す
+    const reload = (throttle: boolean) => {
+      if (document.visibilityState !== "visible") return;
+      if (throttle && Date.now() - last < GITHUB_RELOAD_MIN_INTERVAL_MS) return;
+      last = Date.now();
+      void load(ws);
+    };
+    const onVisible = () => reload(true);
+    const onFocus = () => reload(true);
+    const timer = window.setInterval(() => reload(false), GITHUB_RELOAD_INTERVAL_MS);
+    document.addEventListener("visibilitychange", onVisible);
+    window.addEventListener("focus", onFocus);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisible);
+      window.removeEventListener("focus", onFocus);
+    };
   }, [ws, ready, admin, load, clear]);
 }
 
