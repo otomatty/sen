@@ -9,10 +9,9 @@ import {
   MAX_ALLOWED_DOMAINS,
   normalizeDomain,
   normalizeEmail,
-  parseAllowedDomains,
 } from "../shared/domains";
 import type { ActivityType, IssueRelation, Me, Mutation, NotificationType, RelationType, Role, StateType } from "../shared/types";
-import { auditStatement, invitationRevocationAuditStatement } from "./audit";
+import { auditStatement, invitationRevocationAuditStatement, workspaceChangeAuditStatement } from "./audit";
 import { all, first, run, stmt, batch } from "./db";
 import type { WorkspaceRow } from "./env";
 import type { Change } from "./sync";
@@ -1152,13 +1151,9 @@ export async function applyMutation(ctx: MutationCtx, m: Mutation): Promise<void
     case "workspace.update": {
       assertAdmin(ctx);
       const name = cleanText(a.name, 60, "ワークスペース名");
-      const previous = await first<{ name: string }>(db, "SELECT name FROM workspaces WHERE id = ?", ws.id);
       await db.batch([
+        workspaceChangeAuditStatement(db, { workspaceId: ws.id, actorId: user.id, via: ctx.via, ip: ctx.ip, now }, "workspace.rename", name),
         stmt(db, "UPDATE workspaces SET name = ?, updated_at = ? WHERE id = ?", name, now, ws.id),
-        ...(previous && previous.name !== name ? [auditStatement(db, {
-          workspaceId: ws.id, actorId: user.id, via: ctx.via, ip: ctx.ip, now,
-          action: "workspace.rename", data: { from: previous.name, to: name },
-        }, true)] : []),
       ]);
       touch(ctx, "workspace", ws.id);
       return;
@@ -1182,8 +1177,6 @@ export async function applyMutation(ctx: MutationCtx, m: Mutation): Promise<void
         const mine = emailDomain(user.email);
         if (!domains.includes(mine)) fail(`あなたのメールアドレスのドメイン（${mine}）を含めてください`);
       }
-      const previous = await first<{ allowed_domains: string }>(db, "SELECT allowed_domains FROM workspaces WHERE id = ?", ws.id);
-      const from = parseAllowedDomains(previous?.allowed_domains);
       const to = JSON.stringify(domains);
       // 許可外になった宛先の、まだ使われていない招待は取り消す。メンバーは残す（許可に戻せば再び使える）
       const pending = domains.length > 0 ? await all<{ id: string; email: string }>(
@@ -1196,10 +1189,8 @@ export async function applyMutation(ctx: MutationCtx, m: Mutation): Promise<void
       const revokeParams = [JSON.stringify(restricted)];
       const auditContext = { workspaceId: ws.id, actorId: user.id, via: ctx.via, ip: ctx.ip, now };
       await db.batch([
+        workspaceChangeAuditStatement(db, auditContext, "workspace.allowed_domains", to),
         stmt(db, "UPDATE workspaces SET allowed_domains = ?, updated_at = ? WHERE id = ?", to, now, ws.id),
-        ...(previous && JSON.stringify(from) !== to ? [auditStatement(db, {
-          ...auditContext, action: "workspace.allowed_domains", data: { from, to: domains },
-        }, true)] : []),
         ...(restricted.length ? [
           invitationRevocationAuditStatement(db, revokeWhere, revokeParams, auditContext, "domain_restricted"),
           stmt(db, `UPDATE invitations SET revoked_at = ? WHERE ${revokeWhere} AND accepted_at IS NULL AND revoked_at IS NULL`, now, ...revokeParams),

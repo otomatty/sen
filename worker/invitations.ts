@@ -347,19 +347,19 @@ async function acceptInvitation(c: Context<AppEnv>, row: InviteRow | null) {
   if (!isEmailAllowed(user.email, domains)) return err(c, domainMessage(domains), 403);
   const db = c.env.DB;
   const role = asRole(row.role);
-  const accepted = "EXISTS (SELECT 1 FROM invitations WHERE id = ? AND accepted_by = ? AND accepted_at = ?)";
+  const auditId = crypto.randomUUID();
   const [updated] = await db.batch([
     db.prepare(
       "UPDATE invitations SET accepted_at = ?, accepted_by = ? WHERE id = ? AND accepted_at IS NULL AND revoked_at IS NULL AND expires_at > ?",
     ).bind(now, user.id, row.id, now),
+    auditStatement(db, {
+      id: auditId, workspaceId: row.workspace_id, actorId: user.id, action: "member.join", targetType: "user", targetId: user.id,
+      data: { role, invitationId: row.id }, ip: requestIp(c), now,
+    }, true),
     db.prepare(
       `INSERT OR IGNORE INTO members (workspace_id, user_id, role, created_at)
-       SELECT ?, ?, ?, ? WHERE ${accepted}`,
-    ).bind(row.workspace_id, user.id, role, now, row.id, user.id, now),
-    auditStatement(db, {
-      workspaceId: row.workspace_id, actorId: user.id, action: "member.join", targetType: "user", targetId: user.id,
-      data: { role, invitationId: row.id }, ip: requestIp(c), now,
-    }, [accepted, row.id, user.id, now]),
+       SELECT ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM audit_logs WHERE id = ?)`,
+    ).bind(row.workspace_id, user.id, role, now, auditId),
   ]);
   if (updated.meta.changes === 0) return err(c, INVALID_INVITE, 404);
   const last = await writeChanges(c.env.DB, row.workspace_id, [{ entity: "user", entityId: user.id, op: "upsert" }]);

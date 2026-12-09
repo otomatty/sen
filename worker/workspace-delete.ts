@@ -26,14 +26,10 @@ export function workspaceDeleteStatements(db: D1Database, workspaceId: string): 
 }
 
 export async function deleteWorkspaceFiles(files: R2Bucket, workspaceId: string) {
-  try {
-    let cursor: string | undefined;
-    do {
-      const page = await files.list({ prefix: `${workspaceId}/`, cursor, limit: 1000 });
-      if (page.objects.length) await files.delete(page.objects.map(({ key }) => key));
-      cursor = page.truncated ? page.cursor : undefined;
-    } while (cursor !== undefined);
-  } catch (e) {
-    console.error("ワークスペースの添付ファイルを削除できませんでした", workspaceId, e);
-  }
+  let cursor: string | undefined;
+  do {
+    const page = await files.list({ prefix: `${workspaceId}/`, cursor, limit: 1000 });
+    if (page.objects.length) await files.delete(page.objects.map(({ key }) => key));
+    cursor = page.truncated ? page.cursor : undefined;
+  } while (cursor !== undefined);
 }

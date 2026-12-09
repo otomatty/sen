@@ -70,6 +70,13 @@ async function audit(page: Page, params: Record<string, string>) {
   return (await json<{ entries: AuditRow[] }>(await page.request.get("/api/dev/audit-logs", { params }))).entries;
 }
 
+async function cleanupJobs(page: Page, target: string) {
+  const { jobs } = await json<{ jobs: { target: string; next_at: number }[] }>(
+    await page.request.get("/api/dev/cleanup-jobs"),
+  );
+  return jobs.filter((job) => job.target === target);
+}
+
 function localD1<T>(sql: string): T[] {
   const persist = test.info().config.webServer?.env?.SEN_PERSIST_DIR;
   expect(persist).toBeTruthy();
@@ -525,7 +532,17 @@ test("削除 batch が 409 で取り消されても、同じセッションで�
   await expect.poll(async () => (await me(page)).user?.email).toBe(remaining);
 });
 
-test("削除後に同期ログを書き込めなくても、残ったアカウントに切り替わる", async ({ page, browser }) => {
+test("削除したワークスペースの R2 の後始末が終わると予約が消える", async ({ page }) => {
+  await devSignIn(page);
+  const email = await devSignIn(page);
+  const ws = await createWorkspace(page, "後始末が完了するワークスペース");
+  const { workspace: { id } } = await bootstrap(page, ws);
+
+  expect(await json(await deleteAccount(page, email))).toEqual({ ok: true });
+  await expect.poll(() => cleanupJobs(page, id)).toEqual([]);
+});
+
+test("削除後の同期に失敗してもアカウントは切り替わり、同期を再試行できる", async ({ page, browser }) => {
   const remaining = await devSignIn(page);
   const email = await devSignIn(page);
   const userId = (await me(page)).user!.id;
@@ -536,6 +553,7 @@ test("削除後に同期ログを書き込めなくても、残ったアカウ�
     await devSignIn(admin);
     const ws = await createWorkspace(admin, "同期の書き込みに失敗するワークスペース");
     await accept(page, (await invite(admin, ws, email)).link);
+    const { workspace: { id }, lastSyncId } = await bootstrap(admin, ws);
 
     localD1(`CREATE TRIGGER reject_account_deletion_sync BEFORE INSERT ON sync_log
       WHEN new.entity = 'user' AND new.entity_id = '${userId}' AND new.op = 'delete'
@@ -544,9 +562,17 @@ test("削除後に同期ログを書き込めなくても、残ったアカウ�
       expect(await json(await deleteAccount(page, email))).toEqual({ ok: true });
       expect((await me(page)).user?.email).toBe(remaining);
       expect((await bootstrap(admin, ws)).users.map(({ id }) => id)).not.toContain(userId);
+      const jobs = await cleanupJobs(admin, id);
+      expect(jobs).toHaveLength(1);
+      expect(jobs[0]).toMatchObject({ attempts: 1, kind: "sync", last_error: expect.stringContaining("test sync log write failed") });
+      expect(jobs[0].next_at).toBeGreaterThan(Date.now());
     } finally {
       localD1("DROP TRIGGER reject_account_deletion_sync");
     }
+    expect(await json(await admin.request.post("/api/dev/cleanup-jobs/run", { headers: CLIENT }))).toEqual({ ok: true });
+    expect(await cleanupJobs(admin, id)).toEqual([]);
+    const { changes } = await json<{ changes: SyncChange[] }>(await admin.request.get("/api/sync", { params: { ws, after: lastSyncId } }));
+    expect(changes).toContainEqual(expect.objectContaining({ entity: "user", entityId: userId, op: "delete" }));
   } finally {
     await context.close();
   }

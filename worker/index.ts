@@ -2,6 +2,7 @@ import { DurableObject } from "cloudflare:workers";
 import { addDays, todayYmd } from "../shared/dates";
 import { createApp } from "./app";
 import { AUDIT_RETENTION_MS } from "./audit";
+import { CLEANUP_CRON, runDueCleanupJobs } from "./cleanup-jobs";
 import { all, ensureMigrated, run } from "./db";
 import type { Env } from "./env";
 import { handleWellKnown } from "./oauth/metadata";
@@ -22,8 +23,10 @@ export default {
   },
 
   /** 毎日の掃除：古い同期ログ・OAuth データ・API トークン・セッション・招待・AI 利用回数に加え、1 年より古い監査ログと保存期限を過ぎた削除済みユーザーの台帳を削除する */
-  async scheduled(_event, env) {
+  async scheduled(event, env) {
     await ensureMigrated(env.DB);
+    await runDueCleanupJobs(env).catch((e) => console.error("cleanup jobs could not run", e));
+    if (event.cron === CLEANUP_CRON) return;
     const cutoff = Date.now() - 30 * 86_400_000;
     const rows = await all<{ workspace_id: string; m: number }>(
       env.DB,

@@ -7,6 +7,7 @@ export const AUDIT_RETENTION_MS = 365 * 86_400_000;
 export const DELETED_USER_RETENTION_MS = 365 * 86_400_000;
 
 interface AuditEntryInput {
+  id?: string;
   workspaceId: string | null;
   actorId: string | null;
   via?: string | null;
@@ -30,9 +31,25 @@ export function auditStatement(
     db,
     `INSERT INTO audit_logs (id, workspace_id, actor_id, via, action, target_type, target_id, data, ip_address, created_at)
      SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?${where ? ` WHERE ${where}` : ""}`,
-    crypto.randomUUID(), entry.workspaceId, entry.actorId, entry.via ?? null, entry.action,
+    entry.id ?? crypto.randomUUID(), entry.workspaceId, entry.actorId, entry.via ?? null, entry.action,
     entry.targetType ?? null, entry.targetId ?? null, JSON.stringify(entry.data ?? {}), entry.ip ?? null,
     entry.now ?? Date.now(), ...params,
+  );
+}
+
+/** 更新の直前に置き、その時点のワークスペースの値を記録する。 */
+export function workspaceChangeAuditStatement(
+  db: D1Database,
+  entry: Pick<AuditEntryInput, "workspaceId" | "actorId" | "ip" | "via" | "now">,
+  action: "workspace.rename" | "workspace.allowed_domains",
+  value: string,
+): D1PreparedStatement {
+  const [previous, next] = action === "workspace.rename" ? ["name", "?"] : ["json(allowed_domains)", "json(?)"];
+  return stmt(db,
+    `INSERT INTO audit_logs (id, workspace_id, actor_id, via, action, target_type, target_id, data, ip_address, created_at)
+     SELECT ?, id, ?, ?, ?, NULL, NULL, json_object('from', ${previous}, 'to', ${next}), ?, ?
+     FROM workspaces WHERE id = ? AND ${previous} != ${next}`,
+    crypto.randomUUID(), entry.actorId, entry.via ?? null, action, value, entry.ip ?? null, entry.now ?? Date.now(), entry.workspaceId, value,
   );
 }
 

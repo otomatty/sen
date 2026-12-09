@@ -67,17 +67,18 @@ test("名前の変更と招待が新しい順に記録される", async ({ page 
   expect(JSON.parse(entries[1].data)).toEqual({ from: WORKSPACE_NAME, to: name });
 });
 
-test("招待の承諾が記録される", async ({ page, browser }) => {
+test("同じ招待を並行して承諾しても参加の監査ログは 1 件だけ残る", async ({ page, browser }) => {
   const { ws } = await createWorkspace(page);
   const email = uniqueEmail("audit-member");
   const { link, invitation } = await invite(page.request, ws, email);
-  const token = new URL(link).pathname.split("/").at(-1);
+  const token = inviteToken(link);
   const context = await browser.newContext();
   try {
     const member = await context.newPage();
     await devSignIn(member, { email, name: "一般 メンバー" });
-    const joined = await member.request.post(`/api/invite/${token}/accept`, { headers: CLIENT, data: {} });
-    expect(joined.ok(), await joined.text()).toBeTruthy();
+    const accept = () => member.request.post(`/api/invite/${token}/accept`, { headers: CLIENT, data: {} });
+    const responses = await Promise.all([accept(), accept()]);
+    expect(responses.map((response) => response.status()).sort()).toEqual([200, 404]);
 
     const { entries } = await list(member.request, ws, { action: "member.join" });
     expect(entries).toHaveLength(1);
@@ -118,15 +119,23 @@ test("招待の差し替えとドメイン制限による取り消しが記録�
   const original = await invite(page.request, ws, email);
   const replacement = await invite(page.request, ws, email);
 
-  const response = await page.request.post("/api/mutate", {
-    params: { ws },
-    headers: CLIENT,
-    data: {
-      ops: [{ clientId: randomUUID(), mutation: { type: "workspace.setAllowedDomains", args: { domains: ["example.com"] } } }],
-    },
-  });
-  expect(response.ok(), await response.text()).toBeTruthy();
-  expect(((await response.json()) as MutateResponse).results[0]).toMatchObject({ ok: true });
+  for (const domains of [["example.com"], ["example.com"], ["example.com", "allowed.example.com"]]) {
+    const response = await page.request.post("/api/mutate", {
+      params: { ws },
+      headers: CLIENT,
+      data: {
+        ops: [{ clientId: randomUUID(), mutation: { type: "workspace.setAllowedDomains", args: { domains } } }],
+      },
+    });
+    expect(response.ok(), await response.text()).toBeTruthy();
+    expect(((await response.json()) as MutateResponse).results[0]).toMatchObject({ ok: true });
+  }
+  const { entries: changes } = await list(page.request, ws, { action: "workspace.allowed_domains" });
+  expect(changes).toHaveLength(2);
+  expect(changes.map(({ data }) => JSON.parse(data))).toEqual(expect.arrayContaining([
+    { from: [], to: ["example.com"] },
+    { from: ["example.com"], to: ["example.com", "allowed.example.com"] },
+  ]));
 
   const { entries } = await list(page.request, ws, { action: "invitation.revoke" });
   expect(entries).toHaveLength(2);

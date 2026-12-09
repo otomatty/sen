@@ -22,6 +22,7 @@ import { isEmailAllowed, normalizeEmail, parseAllowedDomains } from "../shared/d
 import { workspaceAccess } from "./access";
 import { auditStatement, DELETED_USER_RETENTION_MS, invitationRevocationAuditStatement, requestIp } from "./audit";
 import { MAX_ACCOUNTS, forwardCookies, getAuth, getSession, getSessionUser, isGoogleConfigured } from "./auth";
+import { runCleanupJob, runDueCleanupJobs, type CleanupJob } from "./cleanup-jobs";
 import { all, ensureMigrated, first, run, stmt } from "./db";
 import type { AppEnv, WorkspaceRow } from "./env";
 import { applyMutation, MutationError, type MutationCtx } from "./mutations";
@@ -44,7 +45,7 @@ import {
 } from "./serialize";
 import { getLastSyncId, notifyRealtime, readChanges, writeChanges, type Change } from "./sync";
 import { USER_REFS } from "./user-refs";
-import { deleteWorkspaceFiles, oauthGrantTokenDeleteStatements, workspaceDeleteStatements } from "./workspace-delete";
+import { oauthGrantTokenDeleteStatements, workspaceDeleteStatements } from "./workspace-delete";
 import { applyOAuthCors } from "./oauth/cors";
 import { registerClient } from "./oauth/clients";
 import { registerAuthorization } from "./oauth/authorize";
@@ -186,7 +187,7 @@ async function signOutDeletedAccount(c: Context<AppEnv>, remainingTokens: string
 }
 
 async function deleteAccount(c: Context<AppEnv>) {
-  const { DB: db, FILES: files } = c.env;
+  const db = c.env.DB;
   const { id: userId, email } = c.get("user");
   const body = await readJson<{ confirmEmail?: unknown; workspaces?: unknown } | null>(c);
   if (typeof body?.confirmEmail !== "string" || body.confirmEmail.toLowerCase() !== email.toLowerCase()) {
@@ -214,12 +215,11 @@ async function deleteAccount(c: Context<AppEnv>) {
   }
 
   const deletedWorkspaces = workspaces.filter(({ outcome }) => outcome === "delete_workspace");
-  const deletedWorkspaceIds = new Set(deletedWorkspaces.map(({ id }) => id));
+  const leavingWorkspaceIds = workspaces.filter(({ outcome }) => outcome === "leave").map(({ id }) => id);
+  const groupId = crypto.randomUUID();
   const auditContext = { actorId: userId, ip: requestIp(c), now: Date.now() };
   const { now } = auditContext;
-  const changes = new Map<string, Change[]>(workspaces
-    .filter(({ outcome }) => outcome === "leave")
-    .map(({ id }) => [id, [{ entity: "user", entityId: userId, op: "delete" }]]));
+  const userDeletion: Change = { entity: "user", entityId: userId, op: "delete" };
   const sessions = await getAuth(c).api.listDeviceSessions({ headers: c.req.raw.headers });
   const remainingTokens: string[] = [];
   const deletedTokens = new Set([c.get("authSession").token]);
@@ -231,7 +231,7 @@ async function deleteAccount(c: Context<AppEnv>) {
   const outcomes = workspaces.map(({ id, name, outcome }) => ({ id, name, outcome }));
   const recipientEmail = normalizeEmail(email);
   try {
-    const statements = [
+    await db.batch([
       // プレビュー後の参加・権限変更・GitHub 連携で削除結果が変わった場合は、制約違反で batch 全体を取り消す。
       stmt(db,
         `${DELETION_WORKSPACES}, expected AS (
@@ -259,14 +259,22 @@ async function deleteAccount(c: Context<AppEnv>) {
       invitationRevocationAuditStatement(db, "email = ?", [recipientEmail], { ...auditContext, workspaceId: null }, "account_deleted"),
       stmt(db, "DELETE FROM invitations WHERE email = ?", recipientEmail),
       ...oauthGrantTokenDeleteStatements(db, "user_id", userId),
-    ];
-    // 同期対象を、参照を解除する直前に同じ batch で取得する。
-    const updatedIndex = statements.length;
-    const results = await db.batch<{ workspace_id: string; id: string; entity: "issue" | "project" }>([
-      ...statements,
+      // 参照を解除する直前に同期対象を保存する。退出済みのワークスペースに残っていた参照も同期する。
       stmt(db,
-        `SELECT workspace_id, id, 'issue' AS entity FROM issues WHERE assignee_id = ? OR ${hasSubscriber("subscriber_ids")}
-         UNION ALL SELECT workspace_id, id, 'project' FROM projects WHERE lead_id = ?`, userId, userId, userId,
+        `WITH affected(target, change) AS (
+           SELECT value, json(?) FROM json_each(?)
+           UNION ALL
+           SELECT workspace_id, json_object('entity', 'issue', 'entityId', id, 'op', 'upsert')
+           FROM issues WHERE assignee_id = ? OR ${hasSubscriber("subscriber_ids")}
+           UNION ALL
+           SELECT workspace_id, json_object('entity', 'project', 'entityId', id, 'op', 'upsert')
+           FROM projects WHERE lead_id = ?
+         )
+         INSERT INTO cleanup_jobs (id, kind, target, payload, group_id, next_at, created_at)
+         SELECT ? || ':' || target, 'sync', target, json_group_array(json(change)), ?, ?, ?
+         FROM affected WHERE target NOT IN (SELECT value FROM json_each(?)) GROUP BY target`,
+        JSON.stringify(userDeletion), JSON.stringify(leavingWorkspaceIds), userId, userId, userId,
+        groupId, groupId, now, now, JSON.stringify(deletedWorkspaces.map(({ id }) => id)),
       ),
       ...userRefDeleteStatements(db, userId, now),
       stmt(db, "DELETE FROM sync_log WHERE entity = 'user' AND entity_id = ?", userId),
@@ -275,15 +283,14 @@ async function deleteAccount(c: Context<AppEnv>) {
         auditStatement(db, {
           ...auditContext, workspaceId: id, action: "workspace.delete", data: { name, urlKey, reason: "account_deleted" },
         }),
+        stmt(db,
+          "INSERT INTO cleanup_jobs (id, kind, target, group_id, next_at, created_at) VALUES (?, 'r2_workspace', ?, ?, ?, ?)",
+          crypto.randomUUID(), id, groupId, now, now,
+        ),
       ]),
       stmt(db, "DELETE FROM users WHERE id = ?", userId),
       stmt(db, "DELETE FROM auth_users WHERE id = ?", userId),
     ]);
-    for (const { workspace_id, id, entity } of results[updatedIndex].results) {
-      if (deletedWorkspaceIds.has(workspace_id)) continue;
-      if (!changes.has(workspace_id)) changes.set(workspace_id, []);
-      changes.get(workspace_id)!.push({ entity, entityId: id, op: "upsert" });
-    }
   } catch (e) {
     if (e instanceof Error && e.message.includes("NOT NULL constraint failed: deleted_users.deleted_at")) {
       const current = await deletionWorkspaces(db, userId);
@@ -292,17 +299,14 @@ async function deleteAccount(c: Context<AppEnv>) {
     throw e;
   }
 
-  await Promise.all([...changes].map(async ([workspaceId, entries]) => {
-    const logSyncError = (e: unknown) => console.error("account deletion sync failed", { workspaceId, error: e });
-    try {
-      const lastSyncId = await writeChanges(db, workspaceId, entries);
-      c.executionCtx.waitUntil(notifyRealtime(c.env, workspaceId, lastSyncId).catch(logSyncError));
-    } catch (e) {
-      logSyncError(e);
+  try {
+    const jobs = await all<CleanupJob>(db, "SELECT * FROM cleanup_jobs WHERE group_id = ? AND next_at <= ?", groupId, Date.now());
+    for (const job of jobs) {
+      if (job.kind === "r2_workspace") c.executionCtx.waitUntil(runCleanupJob(c.env, job));
     }
-  }));
-  if (files) {
-    for (const { id } of deletedWorkspaces) c.executionCtx.waitUntil(deleteWorkspaceFiles(files, id));
+    await Promise.all(jobs.filter(({ kind }) => kind === "sync").map((job) => runCleanupJob(c.env, job)));
+  } catch (e) {
+    console.error("account deletion cleanup could not start", groupId, e);
   }
   try {
     await signOutDeletedAccount(c, remainingTokens, deletedTokens);
@@ -777,6 +781,13 @@ export function createApp() {
   app.post("/dev/age-session", requireDevTools, requireUser, async (c) => {
     const createdAt = new Date(Date.now() - ACCOUNT_DELETION_FRESH_MS - 60 * 60 * 1000).toISOString();
     await run(c.env.DB, "UPDATE auth_sessions SET created_at = ? WHERE token = ?", createdAt, c.get("authSession").token);
+    return c.json({ ok: true });
+  });
+  app.get("/dev/cleanup-jobs", requireDevTools, requireUser, async (c) => {
+    return c.json({ jobs: await all<CleanupJob>(c.env.DB, "SELECT * FROM cleanup_jobs ORDER BY next_at, id") });
+  });
+  app.post("/dev/cleanup-jobs/run", requireDevTools, requireUser, async (c) => {
+    await runDueCleanupJobs(c.env, true);
     return c.json({ ok: true });
   });
   app.get("/dev/audit-logs", requireDevTools, requireUser, async (c) => {
