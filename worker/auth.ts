@@ -6,7 +6,8 @@ import { bearer } from "better-auth/plugins/bearer";
 import { multiSession } from "better-auth/plugins/multi-session";
 import { AVATAR_COLORS } from "../shared/constants";
 import type { Me } from "../shared/types";
-import { first, run } from "./db";
+import { auditStatement, requestIp } from "./audit";
+import { all, first, stmt } from "./db";
 import type { AppEnv, Env } from "./env";
 import { toMe } from "./serialize";
 
@@ -62,6 +63,19 @@ function devSignIn(env: Env): BetterAuthPlugin {
         // ブラウザ内デモは Cookie を使えないので、Authorization: Bearer 用にトークンを返す
         return ctx.json(env.DEMO_MODE === "1" ? { token: session.token } : {});
       }),
+      devGoogleAccount: createAuthEndpoint(
+        "/dev/google-account",
+        { method: "POST", requireHeaders: true, use: [sessionMiddleware] },
+        async (ctx) => {
+          const { googleSub } = (ctx.body ?? {}) as { googleSub?: unknown };
+          const { user } = ctx.context.session;
+          if (!DEV_EMAIL.test(user.email) || typeof googleSub !== "string" || !googleSub) {
+            throw new APIError("BAD_REQUEST", { message: "開発用のメールアドレスと Google の sub が必要です" });
+          }
+          await ctx.context.internalAdapter.linkAccount({ userId: user.id, providerId: "google", accountId: googleSub });
+          return ctx.json({ ok: true });
+        },
+      ),
     },
   };
 }
@@ -170,30 +184,51 @@ export function forwardCookies(c: Context<AppEnv>, headers: Headers) {
  * ログイン中のユーザーと、メールアドレスが確認済みかどうか。
  * 初めてログインしたときは、アプリのプロフィールを作る。
  */
-export async function getSession(c: Context<AppEnv>): Promise<{ user: Me; emailVerified: boolean } | null> {
+export async function getSession(c: Context<AppEnv>) {
   const { headers, response } = await getAuth(c).api.getSession({ headers: c.req.raw.headers, returnHeaders: true });
   forwardCookies(c, headers);
   if (!response) return null;
   const authUser = response.user;
-  const select = () => first<Record<string, unknown>>(c.env.DB, "SELECT * FROM users WHERE id = ?", authUser.id);
+  const db = c.env.DB;
+  const select = () => first<Record<string, unknown>>(db, "SELECT * FROM users WHERE id = ?", authUser.id);
   let row = await select();
   if (!row) {
     const now = Date.now();
-    await run(
-      c.env.DB,
-      "INSERT OR IGNORE INTO users (id, email, name, avatar_color, settings, created_at, updated_at) VALUES (?, ?, ?, ?, '{}', ?, ?)",
+    const createProfile = stmt(
+      db,
+      `INSERT OR IGNORE INTO users (id, email, name, avatar_color, settings, created_at, updated_at)
+       SELECT ?, ?, ?, ?, '{}', ?, ? WHERE EXISTS (SELECT 1 FROM auth_users WHERE id = ?)`,
       authUser.id,
       authUser.email,
       (authUser.name.trim() || authUser.email.split("@")[0]).slice(0, 40),
       AVATAR_COLORS[Math.floor(Math.random() * AVATAR_COLORS.length)],
       now,
       now,
+      authUser.id,
     );
+    const previous = await all<{ id: string }>(db,
+      `SELECT d.id FROM deleted_users d
+       WHERE d.google_sub IN (SELECT account_id FROM auth_accounts WHERE user_id = ? AND provider_id = 'google')
+       ORDER BY d.deleted_at, d.id`,
+      authUser.id,
+    );
+    if (previous.length) {
+      await db.batch([
+        createProfile,
+        auditStatement(db, {
+          workspaceId: null, actorId: authUser.id, action: "account.recreate",
+          data: { previousUserIds: previous.map(({ id }) => id) }, ip: requestIp(c), now,
+        }, true),
+      ]);
+    } else {
+      await createProfile.run();
+    }
     row = await select();
+    if (!row && !await first(db, "SELECT id FROM auth_users WHERE id = ?", authUser.id)) return null;
   }
   // 同じメールアドレスのプロフィールが別の ID で既にある（users と auth_users の ID がずれている）
   if (!row) throw new Error(`ログイン中のユーザー（${authUser.email}）のプロフィールを作成できませんでした`);
-  return { user: toMe(row), emailVerified: authUser.emailVerified };
+  return { user: toMe(row), emailVerified: authUser.emailVerified, authSession: response.session };
 }
 
 /** ログイン中のユーザー */

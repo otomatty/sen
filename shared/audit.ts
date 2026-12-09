@@ -1,5 +1,6 @@
 export const AUDIT_ACTION_LABELS = {
   "workspace.create": "ワークスペースを作成",
+  "workspace.delete": "ワークスペースを削除",
   "workspace.rename": "名前を変更",
   "workspace.allowed_domains": "利用できるドメインを変更",
   "member.join": "招待を受けて参加",
@@ -16,6 +17,7 @@ export const AUDIT_ACTION_LABELS = {
   "github.repo_update": "GitHub リポジトリの連携設定を変更",
   "github.repo_unlink": "GitHub リポジトリの連携を解除",
   "account.delete": "アカウント削除",
+  "account.recreate": "削除したアカウントの Google アカウントで再登録",
 } satisfies Record<string, string>;
 
 export type AuditAction = keyof typeof AUDIT_ACTION_LABELS;

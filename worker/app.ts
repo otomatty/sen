@@ -5,6 +5,7 @@ import type { AuditAction } from "../shared/audit";
 import { auditPage, buildAuditQuery, type AuditRow } from "../shared/audit-query";
 import { AVATAR_COLORS } from "../shared/constants";
 import type {
+  AccountDeletionPreview,
   ApiTokenCreateRequest,
   ApiTokenCreateResponse,
   ApiTokenListResponse,
@@ -16,11 +17,11 @@ import type {
   Mutation,
   ProgressStartedResponse,
 } from "../shared/types";
-import { isEmailAllowed, parseAllowedDomains } from "../shared/domains";
+import { isEmailAllowed, normalizeEmail, parseAllowedDomains } from "../shared/domains";
 import { workspaceAccess } from "./access";
-import { recordAudit, requestIp } from "./audit";
+import { auditStatement, DELETED_USER_RETENTION_MS, recordAudit, requestIp } from "./audit";
 import { MAX_ACCOUNTS, forwardCookies, getAuth, getSession, getSessionUser, isGoogleConfigured } from "./auth";
-import { all, ensureMigrated, first, run } from "./db";
+import { all, ensureMigrated, first, run, stmt } from "./db";
 import type { AppEnv, WorkspaceRow } from "./env";
 import { applyMutation, MutationError, type MutationCtx } from "./mutations";
 import { createWorkspace, seedDemo } from "./seed";
@@ -40,7 +41,9 @@ import {
   toUser,
   toWorkspace,
 } from "./serialize";
-import { getLastSyncId, notifyRealtime, readChanges, writeChanges } from "./sync";
+import { getLastSyncId, notifyRealtime, readChanges, writeChanges, type Change } from "./sync";
+import { USER_REFS } from "./user-refs";
+import { deleteWorkspaceFiles, oauthGrantTokenDeleteStatements, workspaceDeleteStatements } from "./workspace-delete";
 import { applyOAuthCors } from "./oauth/cors";
 import { registerClient } from "./oauth/clients";
 import { registerAuthorization } from "./oauth/authorize";
@@ -65,6 +68,12 @@ import { handleGitHubWebhook } from "./github/webhook";
 import { requestGitHubIssueOp, requestWorkspaceGitHubReconcile } from "./github/issues";
 import { linkGitHubRepo, readGitHubStatus, unlinkGitHubRepo, updateGitHubRepo } from "./github/repos";
 
+declare module "hono" {
+  interface ContextVariableMap {
+    authSession: { token: string; createdAt: Date };
+  }
+}
+
 function err(c: Context, message: string, status = 400) {
   return c.json({ error: message }, status as 400);
 }
@@ -84,6 +93,187 @@ function accountSwitched(c: Context<AppEnv>, userId: string): Response | null {
     return c.json({ error: "別のアカウントに切り替わりました。読み込み直します", code: "account-switched" }, 409);
   }
   return null;
+}
+
+export const ACCOUNT_DELETION_FRESH_MS = 24 * 60 * 60 * 1000;
+
+const DELETION_WORKSPACES = `
+  WITH memberships AS (
+    SELECT w.id, w.name, w.url_key AS urlKey, m.role,
+      (SELECT COUNT(*) FROM members WHERE workspace_id = w.id) AS memberCount,
+      EXISTS (SELECT 1 FROM members WHERE workspace_id = w.id AND role = 'admin' AND user_id != m.user_id) AS otherAdmin,
+      EXISTS (SELECT 1 FROM github_repos WHERE workspace_id = w.id) AS hasGitHub
+    FROM members m JOIN workspaces w ON w.id = m.workspace_id WHERE m.user_id = ?
+  ), deletion_workspaces AS (
+    SELECT id, name, urlKey, role, memberCount, CASE
+      WHEN memberCount = 1 AND hasGitHub THEN 'blocked'
+      WHEN memberCount = 1 THEN 'delete_workspace'
+      WHEN role = 'admin' AND NOT otherAdmin THEN 'blocked'
+      ELSE 'leave'
+    END AS outcome FROM memberships
+  )`;
+
+async function deletionWorkspaces(db: D1Database, userId: string): Promise<AccountDeletionPreview["workspaces"]> {
+  const rows = await all<AccountDeletionPreview["workspaces"][number]>(
+    db, `${DELETION_WORKSPACES} SELECT * FROM deletion_workspaces ORDER BY name, id`, userId,
+  );
+  return rows.map((row) => row.outcome === "blocked" ? {
+    ...row,
+    reason: row.memberCount === 1
+      ? "GitHub 連携を解除してから削除してください"
+      : "ほかのメンバーを管理者にしてから削除してください",
+  } : row);
+}
+
+function deletionBlockedMessage(workspaces: AccountDeletionPreview["workspaces"]) {
+  return workspaces.filter(({ outcome }) => outcome === "blocked")
+    .map(({ name, reason }) => `${name}：${reason}`).join("\n");
+}
+
+function isDeletionSessionFresh(c: Context<AppEnv>) {
+  return Date.now() - new Date(c.get("authSession").createdAt).getTime() <= ACCOUNT_DELETION_FRESH_MS;
+}
+
+const hasSubscriber = (column: string) => `EXISTS (SELECT 1 FROM json_each(${column}) WHERE value = ?)`;
+
+function userRefDeleteStatements(db: D1Database, userId: string, now: number): D1PreparedStatement[] {
+  return USER_REFS.flatMap(({ table, column, onAccountDelete }) => {
+    switch (onAccountDelete) {
+      case "delete":
+        return [stmt(db, `DELETE FROM ${table} WHERE ${column} = ?`, userId)];
+      case "null":
+        return [stmt(db, `UPDATE ${table} SET ${column} = NULL, updated_at = ? WHERE ${column} = ?`, now, userId)];
+      case "json_remove":
+        return [stmt(db,
+          `UPDATE ${table} SET ${column} = (SELECT json_group_array(value) FROM json_each(${column}) WHERE value IS NOT ?),
+           updated_at = ? WHERE ${hasSubscriber(column)}`, userId, now, userId,
+        )];
+      case "keep":
+        return [];
+    }
+  });
+}
+
+async function signOutDeletedAccount(c: Context<AppEnv>) {
+  const { api } = getAuth(c);
+  const headers = c.req.raw.headers;
+  const sessions = await api.listDeviceSessions({ headers });
+  const current = sessions.find(({ session }) => session.token === c.get("authSession").token);
+  if (current) {
+    const revoked = await api.revokeDeviceSession({ body: { sessionToken: current.session.token }, headers, returnHeaders: true });
+    forwardCookies(c, revoked.headers);
+    return;
+  }
+  // 複数アカウント対応前の Cookie には、今のセッションが記録されていないことがある。
+  const other = sessions.find(({ user }) => user.id !== c.get("user").id);
+  const result = other
+    ? await api.setActiveSession({ body: { sessionToken: other.session.token }, headers, returnHeaders: true })
+    : await api.signOut({ headers, returnHeaders: true });
+  forwardCookies(c, result.headers);
+}
+
+async function deleteAccount(c: Context<AppEnv>) {
+  const { DB: db, FILES: files } = c.env;
+  const { id: userId, email } = c.get("user");
+  const body = await readJson<{ confirmEmail?: unknown } | null>(c);
+  if (typeof body?.confirmEmail !== "string" || body.confirmEmail.toLowerCase() !== email.toLowerCase()) {
+    return err(c, "確認のメールアドレスが一致しません");
+  }
+  if (!isDeletionSessionFresh(c)) {
+    return c.json({ error: "安全のため、もう一度ログインしてから削除してください", code: "reauth_required" }, 403);
+  }
+  const workspaces = await deletionWorkspaces(db, userId);
+  const blockedMessage = deletionBlockedMessage(workspaces);
+  if (blockedMessage) return err(c, blockedMessage, 409);
+
+  const deletedWorkspaces = workspaces.filter(({ outcome }) => outcome === "delete_workspace");
+  const deletedWorkspaceIds = new Set(deletedWorkspaces.map(({ id }) => id));
+  const auditContext = { actorId: userId, ip: requestIp(c), now: Date.now() };
+  const { now } = auditContext;
+  const changes = new Map<string, Change[]>(workspaces
+    .filter(({ outcome }) => outcome === "leave")
+    .map(({ id }) => [id, [{ entity: "user", entityId: userId, op: "delete" }]]));
+  const [updated, invitations] = await Promise.all([
+    all<{ workspace_id: string; id: string; entity: "issue" | "project" }>(db,
+      `SELECT workspace_id, id, 'issue' AS entity FROM issues WHERE assignee_id = ? OR ${hasSubscriber("subscriber_ids")}
+       UNION ALL SELECT workspace_id, id, 'project' FROM projects WHERE lead_id = ?`, userId, userId, userId,
+    ),
+    all<{ workspace_id: string; id: string; email: string }>(db,
+      "SELECT workspace_id, id, email FROM invitations WHERE email = ? AND accepted_at IS NULL AND revoked_at IS NULL",
+      normalizeEmail(email),
+    ),
+  ]);
+  for (const { workspace_id, id, entity } of updated) {
+    if (deletedWorkspaceIds.has(workspace_id)) continue;
+    if (!changes.has(workspace_id)) changes.set(workspace_id, []);
+    changes.get(workspace_id)!.push({ entity, entityId: id, op: "upsert" });
+  }
+
+  await signOutDeletedAccount(c);
+
+  const outcomes = workspaces.map(({ id, name, outcome }) => ({ id, name, outcome }));
+  try {
+    await db.batch([
+      // プレビュー後の参加・権限変更・GitHub 連携で削除結果が変わった場合は、制約違反で batch 全体を取り消す。
+      stmt(db,
+        `${DELETION_WORKSPACES}, expected AS (
+           SELECT value ->> 'id' AS id, value ->> 'name' AS name, value ->> 'outcome' AS outcome,
+             value ->> 'urlKey' AS urlKey FROM json_each(?)
+         )
+         INSERT INTO deleted_users (id, email, name, github_login, google_sub, deleted_at, purge_after)
+         SELECT account.id, COALESCE(u.email, ''), COALESCE(u.name, ''), u.github_login,
+           (SELECT account_id FROM auth_accounts WHERE user_id = u.id AND provider_id = 'google' LIMIT 1),
+           CASE WHEN u.id IS NOT NULL
+             AND (SELECT COUNT(*) FROM deletion_workspaces) = (SELECT COUNT(*) FROM expected)
+             AND NOT EXISTS (SELECT id, name, outcome, urlKey FROM deletion_workspaces EXCEPT SELECT * FROM expected)
+             THEN ? END, ?
+         FROM (SELECT ? AS id) account LEFT JOIN users u ON u.id = account.id`,
+        userId, JSON.stringify(workspaces), now, now + DELETED_USER_RETENTION_MS, userId,
+      ),
+      auditStatement(db, {
+        ...auditContext, workspaceId: null, action: "account.delete", targetType: "user", targetId: userId,
+        data: { workspaces: outcomes },
+      }, true),
+      ...workspaces.map(({ id, outcome }) => auditStatement(db, {
+        ...auditContext, workspaceId: id, action: "account.delete", targetType: "user", targetId: userId, data: { outcome },
+      })),
+      ...invitations.flatMap(({ id, workspace_id, email }) => [
+        stmt(db, "UPDATE invitations SET revoked_at = ? WHERE id = ? AND accepted_at IS NULL AND revoked_at IS NULL", now, id),
+        auditStatement(db, {
+          ...auditContext, workspaceId: workspace_id, action: "invitation.revoke", targetType: "invitation", targetId: id,
+          data: { email, reason: "account_deleted" },
+        }, true),
+      ]),
+      ...oauthGrantTokenDeleteStatements(db, "user_id", userId),
+      ...userRefDeleteStatements(db, userId, now),
+      ...deletedWorkspaces.flatMap(({ id, name, urlKey }) => [
+        ...workspaceDeleteStatements(db, id),
+        auditStatement(db, {
+          ...auditContext, workspaceId: id, action: "workspace.delete", data: { name, urlKey, reason: "account_deleted" },
+        }),
+      ]),
+      stmt(db, "DELETE FROM users WHERE id = ?", userId),
+      stmt(db, "DELETE FROM auth_users WHERE id = ?", userId),
+    ]);
+  } catch (e) {
+    if (e instanceof Error && e.message.includes("NOT NULL constraint failed: deleted_users.deleted_at")) {
+      const current = await deletionWorkspaces(db, userId);
+      return err(c, deletionBlockedMessage(current) || "ワークスペースの状態が変わりました。確認してからもう一度お試しください", 409);
+    }
+    throw e;
+  }
+
+  try {
+    await Promise.all([...changes].map(async ([workspaceId, entries]) => {
+      const lastSyncId = await writeChanges(db, workspaceId, entries);
+      c.executionCtx.waitUntil(notifyRealtime(c.env, workspaceId, lastSyncId));
+    }));
+  } finally {
+    if (files) {
+      for (const { id } of deletedWorkspaces) c.executionCtx.waitUntil(deleteWorkspaceFiles(files, id));
+    }
+  }
+  return c.json({ ok: true });
 }
 
 export function createApp() {
@@ -117,6 +307,7 @@ export function createApp() {
     if (switched) return switched;
     c.set("user", session.user);
     c.set("emailVerified", session.emailVerified);
+    c.set("authSession", session.authSession);
     await next();
   };
 
@@ -178,6 +369,15 @@ export function createApp() {
     const defaultWorkspaceId = stored && workspaces.some((w) => w.id === stored) ? stored : null;
     return c.json({ user, workspaces, invitations, defaultWorkspaceId });
   });
+
+  app.get("/me/deletion", requireUser, async (c) => {
+    const { id, email } = c.get("user");
+    const workspaces = await deletionWorkspaces(c.env.DB, id);
+    return c.json({
+      email, sessionFresh: isDeletionSessionFresh(c), canDelete: !deletionBlockedMessage(workspaces), workspaces,
+    } satisfies AccountDeletionPreview);
+  });
+  app.delete("/me", requireUser, deleteAccount);
 
   // 既定のワークスペース。users.settings はワークスペースのスナップショットに入るため、users の列に保存する。
   app.post("/me/default-workspace", requireUser, async (c) => {
@@ -528,10 +728,16 @@ export function createApp() {
   }
 
   // ---------------- 開発用 ----------------
-  app.get("/dev/audit-logs", async (c, next) => {
+  const requireDevTools: MiddlewareHandler<AppEnv> = async (c, next) => {
     if (c.env.DEV_TOOLS !== "1") return err(c, "無効です", 404);
     await next();
-  }, requireUser, async (c) => {
+  };
+  app.post("/dev/age-session", requireDevTools, requireUser, async (c) => {
+    const createdAt = new Date(Date.now() - ACCOUNT_DELETION_FRESH_MS - 60 * 60 * 1000).toISOString();
+    await run(c.env.DB, "UPDATE auth_sessions SET created_at = ? WHERE token = ?", createdAt, c.get("authSession").token);
+    return c.json({ ok: true });
+  });
+  app.get("/dev/audit-logs", requireDevTools, requireUser, async (c) => {
     const { ws, accountOnly, actor, action, since, until, limit: rawLimit, before } = c.req.query();
     const integer = (value: string | undefined) => value === undefined ? undefined : /^-?\d+$/.test(value) ? Number(value) : NaN;
     const limit = integer(rawLimit);

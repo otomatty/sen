@@ -46,6 +46,18 @@ export interface WorkspaceSummary {
   urlKey: string;
 }
 
+export interface AccountDeletionPreview {
+  email: string;
+  sessionFresh: boolean;
+  canDelete: boolean;
+  workspaces: (WorkspaceSummary & {
+    role: Role;
+    memberCount: number;
+    outcome: "leave" | "delete_workspace" | "blocked";
+    reason?: string;
+  })[];
+}
+
 /** このブラウザでログインしているアカウント（複数アカウント） */
 export interface DeviceAccount {
   id: string;
