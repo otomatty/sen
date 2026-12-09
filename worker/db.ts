@@ -9,7 +9,8 @@ import assistantUsageSql from "../migrations/0008_assistant_usage.sql?raw";
 import oauthSql from "../migrations/0011_oauth.sql?raw";
 import githubSql from "../migrations/0010_github.sql?raw";
 import attachmentsSql from "../migrations/0012_attachments.sql?raw";
-import auditLogsSql from "../migrations/0013_audit_logs.sql?raw";
+import googleChatSql from "../migrations/0013_google_chat.sql?raw";
+import auditLogsSql from "../migrations/0014_audit_logs.sql?raw";
 // sync.ts は db.ts を import する。writeChanges は移行の関数の中でしか呼ばないので、循環しても読み込み時には問題にならない。
 import { migrateBodiesToMarkdown } from "./markdown-migration";
 import { writeChanges } from "./sync";
@@ -67,7 +68,8 @@ const MIGRATIONS: Migration[] = [
   { name: "0010_github.sql", sql: githubSql },
   { name: "0011_oauth.sql", sql: oauthSql },
   { name: "0012_attachments.sql", sql: attachmentsSql },
-  { name: "0013_audit_logs.sql", sql: auditLogsSql },
+  { name: "0013_google_chat.sql", sql: googleChatSql },
+  { name: "0014_audit_logs.sql", sql: auditLogsSql },
 ];
 
 export function splitSql(sql: string): string[] {

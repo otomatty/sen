@@ -6,6 +6,7 @@ import type { AppEnv } from "../env";
 import { MutationError, type MutationCtx } from "../mutations";
 import { notifyRealtime, writeChanges } from "../sync";
 import { scheduleGitHubSync } from "../github/config";
+import { scheduleGoogleChat } from "../google-chat/schedule";
 import { publicOrigin, type ApiTokenAuth } from "../tokens";
 import { authenticateBearer } from "../oauth/grants";
 import { openResolver, ToolError } from "./context";
@@ -165,6 +166,7 @@ async function invokeTool(c: Context<AppEnv>, auth: ApiTokenAuth, tool: McpTool,
       const lastSyncId = await writeChanges(c.env.DB, auth.ws.id, mutation.changes);
       c.executionCtx?.waitUntil?.(notifyRealtime(c.env, auth.ws.id, lastSyncId));
       c.executionCtx?.waitUntil?.(scheduleGitHubSync(c.env, auth.ws, mutation.changes, auth.via));
+      c.executionCtx?.waitUntil?.(scheduleGoogleChat(c.env, auth.ws, mutation.changes));
     }
   }
   const body: Record<string, unknown> = { content: [{ type: "text", text }] };

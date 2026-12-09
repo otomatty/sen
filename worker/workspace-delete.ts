@@ -5,7 +5,7 @@ const WORKSPACE_TABLES = [
   "notifications", "sync_log", "sync_meta", "api_tokens", "invitations", "github_repos",
   "github_issue_links", "github_comment_links", "github_pull_links", "github_sync_attempts",
   "github_issue_create_skips", "github_import_skips", "github_pull_pending_refs",
-  "oauth_codes", "oauth_grants", "attachments", "members",
+  "oauth_codes", "oauth_grants", "attachments", "google_chat_webhooks", "members",
 ];
 
 /** oauth_grants を削除する前に、接続に属するトークンを削除する。 */

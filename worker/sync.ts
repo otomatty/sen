@@ -26,6 +26,8 @@ export interface Change {
   data?: unknown;
   /** 特定ユーザーにだけ配信する変更（通知など） */
   userId?: string | null;
+  /** comment.create で作られたとき true。Google Chat の通知が、追加と編集を見分けるのに使う */
+  created?: boolean;
 }
 
 const TABLE: Record<Exclude<EntityName, "user" | "workspace" | "githubRepo" | "githubLink" | "githubPull">, [string, (r: never) => unknown]> = {
@@ -92,13 +94,14 @@ export async function loadEntity(db: D1Database, workspaceId: string, entity: En
 /** 変更を同期ログに書き込み、最新の syncId を返す */
 export async function writeChanges(db: D1Database, workspaceId: string, changes: Change[]): Promise<number> {
   if (changes.length) {
-    // 同じエンティティへの連続した upsert は最後の 1 件にまとめる
+    // 同じエンティティへの upsert が続くとき、データを持たない後続の upsert は先の 1 件にまとめる。
     const deduped: Change[] = [];
     const seen = new Map<string, number>();
     for (const ch of changes) {
       const key = `${ch.entity}:${ch.entityId}:${ch.userId ?? ""}`;
       const idx = seen.get(key);
       if (idx !== undefined && ch.op === "upsert" && deduped[idx].op === "upsert" && ch.data === undefined) {
+        if (ch.created === true) deduped[idx] = { ...deduped[idx], created: true };
         continue;
       }
       seen.set(key, deduped.length);

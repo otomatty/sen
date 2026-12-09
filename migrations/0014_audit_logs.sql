@@ -1,4 +1,4 @@
--- 監査ログ。ワークスペースの管理者が見る。1 年で削除する
+-- 監査ログ。Sen の運用者だけが CLI（bun run audit-log）で見る。1 年で削除する
 -- workspace_id が NULL の行はアカウント単位の操作（例：アカウント削除）
 -- actor_id が NULL の行はシステム（GitHub の Webhook など）による操作
 CREATE TABLE IF NOT EXISTS audit_logs (

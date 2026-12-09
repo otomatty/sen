@@ -29,6 +29,7 @@ export const USER_REFS: {
   { table: "invitations", column: "invited_by", onAccountDelete: "keep" },
   { table: "invitations", column: "accepted_by", onAccountDelete: "keep" },
   { table: "github_repos", column: "linked_by", onAccountDelete: "keep" },
+  { table: "google_chat_webhooks", column: "created_by", onAccountDelete: "keep" },
   { table: "attachments", column: "uploader_id", onAccountDelete: "keep" },
   { table: "audit_logs", column: "actor_id", onAccountDelete: "keep" },
 ];

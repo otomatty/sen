@@ -543,7 +543,7 @@ export async function applyMutation(ctx: MutationCtx, m: Mutation): Promise<void
       );
       await syncAttachmentRefs(ctx, "issue", a.id, description);
       touch(ctx, "issue", a.id);
-      await addActivity(ctx, a.id, "created", { stateType: state.type });
+      await addActivity(ctx, a.id, "created", { stateType: state.type, priority });
       if (assigneeId) await addNotifications(ctx, [assigneeId], a.id, "assigned");
       return;
     }
@@ -756,7 +756,7 @@ export async function applyMutation(ctx: MutationCtx, m: Mutation): Promise<void
         githubAuthor,
       );
       await syncAttachmentRefs(ctx, "comment", a.id, body);
-      touch(ctx, "comment", a.id);
+      ctx.changes.push({ entity: "comment", entityId: a.id, op: "upsert", created: true });
       const members = await all<Row>(
         db,
         "SELECT u.id, u.name FROM users u JOIN members m ON m.user_id = u.id WHERE m.workspace_id = ?",

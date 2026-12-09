@@ -19,6 +19,7 @@ Sen を使う人向けの説明です。開発の手順は、リポジトリ直�
 - [アプリ・オフライン・同期](12-app.md)
 - [使い方動画と AI アシスタント](13-help.md)
 - [GitHub 連携](14-github.md)
+- [Google Chat 連携](15-google-chat.md)
 
 ## 更新のルール
 

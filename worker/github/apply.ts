@@ -5,6 +5,7 @@ import type { Me, Mutation, Role } from "../../shared/types";
 import type { Env, WorkspaceRow } from "../env";
 import { applyMutation, recordGitHubActivity, StaleIssueWrite, type MutationCtx } from "../mutations";
 import { notifyRealtime, writeChanges, type Change } from "../sync";
+import { scheduleGoogleChat } from "../google-chat/schedule";
 
 export interface GitHubActivityData {
   action: "created" | "linked" | "unlinked" | "imported";
@@ -56,4 +57,5 @@ export async function commitGitHubChanges(env: Env, ws: WorkspaceRow, changes: C
   if (!changes.length) return;
   const last = await writeChanges(env.DB, ws.id, changes);
   await notifyRealtime(env, ws.id, last);
+  await scheduleGoogleChat(env, ws, changes);
 }

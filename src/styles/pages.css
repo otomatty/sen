@@ -586,6 +586,25 @@
   min-width: 0;
   max-width: 100%;
 }
+.google-chat-events {
+  display: grid;
+  gap: 8px;
+  padding: 12px 0;
+}
+.google-chat-events label {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+.google-chat-events input {
+  flex: none;
+}
+.google-chat-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 12px 0;
+}
 .github-hook {
   padding: 4px 0 8px;
   min-width: 0;

@@ -44,6 +44,16 @@ export interface Env {
    * 設定されていれば https://api.github.com の代わりにこのオリジンへ送る（E2E の模擬サーバー用）。本番では無視する。
    */
   GITHUB_API_ORIGIN_FOR_TESTS?: string;
+  /**
+   * DEV_TOOLS が "1" のときだけ有効。
+   * Google Chat の Webhook URL として許可する追加のオリジン（E2E の模擬サーバー用）。本番では無視する。
+   */
+  GOOGLE_CHAT_API_ORIGIN_FOR_TESTS?: string;
+  /**
+   * DEV_TOOLS が "1" のときだけ有効。
+   * Google Chat の通知をまとめる待ち時間（ミリ秒）。本番では無視する。
+   */
+  GOOGLE_CHAT_BATCH_MS_FOR_TESTS?: string;
   /** Claude API のキー（`wrangler secret put ANTHROPIC_API_KEY`）。無ければ AI アシスタントは無効 */
   ANTHROPIC_API_KEY?: string;
   /** 1 人が 1 日（日本時間）に質問できる回数。省略時は 30。正の整数でなければ 30 */
