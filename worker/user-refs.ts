@@ -1,4 +1,9 @@
-/** ユーザー ID を参照する列と、アカウント削除時の扱い。 */
+/**
+ * ユーザー ID を参照する列と、アカウント削除時の扱い。
+ * 削除 batch は別途、sync_log の entity = 'user' / entity_id = 本人の行も消す。
+ * 全員向けのプロフィールには user_id が無い。削除を知らせる op: 'delete' は batch 後に書く。
+ * 招待の宛先もユーザー ID ではなくメールアドレスで照合して削除する。
+ */
 export const USER_REFS: {
   table: string;
   column: string;

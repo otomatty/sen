@@ -1,5 +1,6 @@
 import { Hono } from "hono";
 import type { Context, MiddlewareHandler } from "hono";
+import { serialize } from "hono/utils/cookie";
 import { APIError } from "better-auth/api";
 import type { AuditAction } from "../shared/audit";
 import { auditPage, buildAuditQuery, type AuditRow } from "../shared/audit-query";
@@ -154,21 +155,28 @@ function userRefDeleteStatements(db: D1Database, userId: string, now: number): D
   });
 }
 
-async function signOutDeletedAccount(c: Context<AppEnv>) {
-  const { api } = getAuth(c);
+async function signOutDeletedAccount(c: Context<AppEnv>, remainingTokens: string[], deletedTokens: Set<string>) {
+  const auth = getAuth(c);
   const headers = c.req.raw.headers;
-  const sessions = await api.listDeviceSessions({ headers });
-  const current = sessions.find(({ session }) => session.token === c.get("authSession").token);
-  if (current) {
-    const revoked = await api.revokeDeviceSession({ body: { sessionToken: current.session.token }, headers, returnHeaders: true });
-    forwardCookies(c, revoked.headers);
-    return;
+  for (const sessionToken of remainingTokens) {
+    try {
+      // setActiveSession は切り替え先の署名付き Cookie とセッションを検証する。
+      const switched = await auth.api.setActiveSession({ body: { sessionToken }, headers, returnHeaders: true });
+      const { name, attributes } = (await auth.$context).authCookies.sessionToken;
+      forwardCookies(c, switched.headers);
+      // revokeDeviceSession は削除済みのセッションでは認証できないので、Cookie を直接失効させる。
+      for (const token of deletedTokens) {
+        c.header("set-cookie", serialize(`${name}_multi-${token.toLowerCase()}`, "", {
+          ...attributes, maxAge: 0,
+        }), { append: true });
+      }
+      return;
+    } catch (e) {
+      // 切り替え先が同時にログアウトしていたら、次に残っているアカウントを試す。
+      if (!(e instanceof APIError) || e.statusCode !== 401) throw e;
+    }
   }
-  // 複数アカウント対応前の Cookie には、今のセッションが記録されていないことがある。
-  const other = sessions.find(({ user }) => user.id !== c.get("user").id);
-  const result = other
-    ? await api.setActiveSession({ body: { sessionToken: other.session.token }, headers, returnHeaders: true })
-    : await api.signOut({ headers, returnHeaders: true });
+  const result = await auth.api.signOut({ headers, returnHeaders: true });
   forwardCookies(c, result.headers);
 }
 
@@ -193,15 +201,12 @@ async function deleteAccount(c: Context<AppEnv>) {
   const changes = new Map<string, Change[]>(workspaces
     .filter(({ outcome }) => outcome === "leave")
     .map(({ id }) => [id, [{ entity: "user", entityId: userId, op: "delete" }]]));
-  const [updated, invitations] = await Promise.all([
+  const [updated, sessions] = await Promise.all([
     all<{ workspace_id: string; id: string; entity: "issue" | "project" }>(db,
       `SELECT workspace_id, id, 'issue' AS entity FROM issues WHERE assignee_id = ? OR ${hasSubscriber("subscriber_ids")}
        UNION ALL SELECT workspace_id, id, 'project' FROM projects WHERE lead_id = ?`, userId, userId, userId,
     ),
-    all<{ workspace_id: string; id: string; email: string }>(db,
-      "SELECT workspace_id, id, email FROM invitations WHERE email = ? AND accepted_at IS NULL AND revoked_at IS NULL",
-      normalizeEmail(email),
-    ),
+    getAuth(c).api.listDeviceSessions({ headers: c.req.raw.headers }),
   ]);
   for (const { workspace_id, id, entity } of updated) {
     if (deletedWorkspaceIds.has(workspace_id)) continue;
@@ -209,9 +214,16 @@ async function deleteAccount(c: Context<AppEnv>) {
     changes.get(workspace_id)!.push({ entity, entityId: id, op: "upsert" });
   }
 
-  await signOutDeletedAccount(c);
+  const remainingTokens: string[] = [];
+  const deletedTokens = new Set([c.get("authSession").token]);
+  for (const { user, session } of sessions) {
+    if (user.id === userId) deletedTokens.add(session.token);
+    else remainingTokens.push(session.token);
+  }
 
   const outcomes = workspaces.map(({ id, name, outcome }) => ({ id, name, outcome }));
+  const recipientEmail = normalizeEmail(email);
+  const pendingInvitations = "email = ? AND accepted_at IS NULL AND revoked_at IS NULL";
   try {
     await db.batch([
       // プレビュー後の参加・権限変更・GitHub 連携で削除結果が変わった場合は、制約違反で batch 全体を取り消す。
@@ -237,15 +249,19 @@ async function deleteAccount(c: Context<AppEnv>) {
       ...workspaces.map(({ id, outcome }) => auditStatement(db, {
         ...auditContext, workspaceId: id, action: "account.delete", targetType: "user", targetId: userId, data: { outcome },
       })),
-      ...invitations.flatMap(({ id, workspace_id, email }) => [
-        stmt(db, "UPDATE invitations SET revoked_at = ? WHERE id = ? AND accepted_at IS NULL AND revoked_at IS NULL", now, id),
-        auditStatement(db, {
-          ...auditContext, workspaceId: workspace_id, action: "invitation.revoke", targetType: "invitation", targetId: id,
-          data: { email, reason: "account_deleted" },
-        }, true),
-      ]),
+      // 未承諾の招待は取り消しとして監査ログに残し、承諾済みも含めて本人あての招待を消す。
+      stmt(db,
+        `INSERT INTO audit_logs (id, workspace_id, actor_id, action, target_type, target_id, data, ip_address, created_at)
+         SELECT lower(hex(randomblob(4)) || '-' || hex(randomblob(2)) || '-4' || substr(hex(randomblob(2)), 2)
+           || '-' || substr('89ab', (random() & 3) + 1, 1) || substr(hex(randomblob(2)), 2) || '-' || hex(randomblob(6))),
+           workspace_id, ?, 'invitation.revoke', 'invitation', id,
+           json_object('email', email, 'reason', 'account_deleted'), ?, ?
+         FROM invitations WHERE ${pendingInvitations}`, userId, auditContext.ip, now, recipientEmail,
+      ),
+      stmt(db, "DELETE FROM invitations WHERE email = ?", recipientEmail),
       ...oauthGrantTokenDeleteStatements(db, "user_id", userId),
       ...userRefDeleteStatements(db, userId, now),
+      stmt(db, "DELETE FROM sync_log WHERE entity = 'user' AND entity_id = ?", userId),
       ...deletedWorkspaces.flatMap(({ id, name, urlKey }) => [
         ...workspaceDeleteStatements(db, id),
         auditStatement(db, {
@@ -272,6 +288,12 @@ async function deleteAccount(c: Context<AppEnv>) {
     if (files) {
       for (const { id } of deletedWorkspaces) c.executionCtx.waitUntil(deleteWorkspaceFiles(files, id));
     }
+  }
+  try {
+    await signOutDeletedAccount(c, remainingTokens, deletedTokens);
+  } catch (e) {
+    // 削除は確定済み。セッションの行も消えているので、Cookie が残っても次のリクエストでログアウト扱いになる。
+    console.error(e);
   }
   return c.json({ ok: true });
 }

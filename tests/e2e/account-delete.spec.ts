@@ -1,11 +1,12 @@
 import { randomUUID } from "node:crypto";
+import { execFileSync } from "node:child_process";
 import { readdirSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { expect, test, type APIResponse, type Page } from "@playwright/test";
 // @ts-expect-error 型定義のない CommonJS モジュール
 import initSqlJs from "sql.js";
 import type { AuditRow } from "../../shared/audit-query";
-import type { AccountDeletionPreview, BootstrapPayload, InvitationCreateResponse, Me, Mutation } from "../../shared/types";
+import type { AccountDeletionPreview, BootstrapPayload, InvitationCreateResponse, Me, Mutation, SyncChange } from "../../shared/types";
 import { USER_REFS } from "../../worker/user-refs";
 import { workspaceDeleteStatements } from "../../worker/workspace-delete";
 import { devSignIn, dismissWelcome, inviteToken, uniqueEmail } from "./helpers";
@@ -64,6 +65,17 @@ async function audit(page: Page, params: Record<string, string>) {
   return (await json<{ entries: AuditRow[] }>(await page.request.get("/api/dev/audit-logs", { params }))).entries;
 }
 
+function localD1<T>(sql: string): T[] {
+  const persist = test.info().config.webServer?.env?.SEN_PERSIST_DIR;
+  expect(persist).toBeTruthy();
+  const output = execFileSync("bunx", [
+    "wrangler", "d1", "execute", "sen-db", "--local", "--persist-to", persist!, "--json", "--command", sql,
+  ], { encoding: "utf8", timeout: 30_000 });
+  const [result] = JSON.parse(output) as { success: boolean; results: T[] }[];
+  expect(result.success).toBe(true);
+  return result.results;
+}
+
 test("削除確認で、一人のワークスペース・管理者が自分だけのワークスペース・一般参加を区別する", async ({ page, browser }) => {
   const email = await devSignIn(page);
   const own = await createWorkspace(page, "自分だけ");
@@ -88,6 +100,13 @@ test("削除確認で、一人のワークスペース・管理者が自分だ�
       expect.objectContaining({ urlKey: joined, role: "member", memberCount: 2, outcome: "leave" }),
     ]));
 
+    const dialog = await openDeletionDialog(page, own);
+    await expect(dialog.getByRole("status").filter({ hasText: "削除する前に、1 件の対応が必要です" })).toBeVisible();
+    for (const [name, label] of [["自分だけ", "一緒に削除"], ["管理者は自分だけ", "対応が必要"], ["一般参加", "外れる"]]) {
+      const row = dialog.getByRole("listitem").filter({ has: page.getByText(name, { exact: true }) });
+      await expect(row.locator(".pill")).toHaveText(label);
+    }
+
     const rejected = await deleteAccount(page, email);
     expect(rejected.status()).toBe(409);
     expect(await rejected.json()).toEqual({ error: "管理者は自分だけ：ほかのメンバーを管理者にしてから削除してください" });
@@ -102,6 +121,7 @@ test("削除確認で、一人のワークスペース・管理者が自分だ�
 test("削除で担当・購読・リードが解除され、課題とコメントと監査ログは残る", async ({ page, browser }) => {
   const name = "削除 テスト";
   const email = await devSignIn(page, { name });
+  const githubLogin = `deleted-${randomUUID().slice(0, 8)}`;
   const ownName = "削除するワークスペース";
   const own = await createWorkspace(page, ownName);
   const ownId = (await bootstrap(page, own)).workspace.id;
@@ -111,14 +131,18 @@ test("削除で担当・購読・リードが解除され、課題とコメン�
     const other = await otherContext.newPage();
     await devSignIn(other);
     const shared = await createWorkspace(other, "残すワークスペース");
-    await accept(page, (await invite(other, shared, email)).link);
+    const accepted = await invite(other, shared, email);
+    await accept(page, accepted.link);
     const pending = await createWorkspace(other, "未承諾の招待");
     const { invitation } = await invite(other, pending, email);
+    await mutate(other, shared, { type: "member.update", args: { userId, role: "admin" } });
+    const outgoing = await invite(page, shared, uniqueEmail());
     const before = await bootstrap(other, shared);
     const issueId = randomUUID();
     const commentId = randomUUID();
     const projectId = randomUUID();
     await mutate(page, shared,
+      { type: "user.update", args: { githubLogin } },
       { type: "issue.create", args: { id: issueId, teamId: before.teams[0].id, title: "残す課題", assigneeId: userId } },
       { type: "issue.update", args: { id: issueId, patch: { subscriberIds: [before.me.id, userId] } } },
       { type: "comment.create", args: { id: commentId, issueId, body: "残すコメント" } },
@@ -130,6 +154,13 @@ test("削除で担当・購読・リードが解除され、課題とコメン�
       assigneeId: userId, subscriberIds: [before.me.id, userId],
     });
     expect(await preview(page)).toMatchObject({ canDelete: true, sessionFresh: true });
+    const readSync = async (cursor: number) => (await json<{ changes: SyncChange[] }>(
+      await other.request.get("/api/sync", { params: { ws: shared, after: cursor } }),
+    )).changes;
+    const userChanges = (entries: SyncChange[]) => entries.filter(({ entity, entityId }) => entity === "user" && entityId === userId);
+    expect(userChanges(await readSync(0))).toContainEqual(expect.objectContaining({
+      op: "upsert", data: expect.objectContaining({ name, email, githubLogin }),
+    }));
 
     expect(await json(await deleteAccount(page, email.toUpperCase()))).toEqual({ ok: true });
     expect((await me(page)).user).toBeNull();
@@ -144,12 +175,12 @@ test("削除で担当・購読・リードが解除され、課題とコメン�
     expect(after.projects.find(({ id }) => id === projectId)).toMatchObject({ leadId: null });
     const thread = await json(await other.request.get(`/api/issues/${issueId}/thread`, { params: { ws: shared } }));
     expect(thread).toMatchObject({ comments: [expect.objectContaining({ id: commentId, userId, body: "残すコメント" })] });
-    const sync = await json(await other.request.get("/api/sync", { params: { ws: shared, after: lastSyncId } }));
-    expect(sync).toMatchObject({ changes: expect.arrayContaining([
+    expect(await readSync(lastSyncId)).toEqual(expect.arrayContaining([
       expect.objectContaining({ entity: "user", entityId: userId, op: "delete" }),
       expect.objectContaining({ entity: "issue", entityId: issueId, op: "upsert", data: expect.objectContaining({ assigneeId: null }) }),
       expect.objectContaining({ entity: "project", entityId: projectId, op: "upsert", data: expect.objectContaining({ leadId: null }) }),
-    ]) });
+    ]));
+    expect(userChanges(await readSync(0))).toEqual([expect.objectContaining({ op: "delete", data: null })]);
 
     const [deleted] = await audit(other, { accountOnly: "1", actor: userId, action: "account.delete" });
     expect(deleted).toMatchObject({
@@ -170,6 +201,13 @@ test("削除で担当・購読・リードが解除され、課題とコメン�
     expect(JSON.parse(revoked.data)).toEqual({ email, reason: "account_deleted" });
     const pendingList = await json(await other.request.get("/api/invitations", { params: { ws: pending } }));
     expect(pendingList).toMatchObject({ invitations: [] });
+    const deletedInviteIds = [accepted.invitation.id, invitation.id];
+    for (const id of deletedInviteIds) expect(id).toMatch(/^[0-9a-f-]+$/i);
+    expect(localD1(`SELECT id FROM invitations WHERE id IN ('${deletedInviteIds.join("', '")}')`)).toEqual([]);
+    const sharedInvitations = await json(await other.request.get("/api/invitations", { params: { ws: shared } }));
+    expect(sharedInvitations).toMatchObject({
+      invitations: expect.arrayContaining([expect.objectContaining({ id: outgoing.invitation.id })]),
+    });
   } finally {
     await otherContext.close();
   }
@@ -196,10 +234,15 @@ test("確認メールが違う場合と古いセッションでは削除でき�
 
 test("同じブラウザに残るアカウントに切り替わる", async ({ page }) => {
   const remaining = await devSignIn(page);
+  const storedSessions = () => page.context().cookies().then((cookies) => cookies.filter(({ name }) => name.includes("_multi-")));
+  const remainingCookies = await storedSessions();
+  expect(remainingCookies).toHaveLength(1);
   const email = await devSignIn(page);
   expect((await me(page)).user?.email).toBe(email);
+  expect(await storedSessions()).toHaveLength(2);
   expect(await json(await deleteAccount(page, email))).toEqual({ ok: true });
   expect((await me(page)).user?.email).toBe(remaining);
+  expect(await storedSessions()).toEqual(remainingCookies);
 });
 
 test("同じ Google の sub で再登録すると新しい ID になり、再登録の監査ログが一度だけ残る", async ({ page }) => {
@@ -281,10 +324,11 @@ test("ワークスペースごとの扱いを確認し、メールアドレス�
     await accept(page, (await invite(other, joined, email)).link);
 
     const dialog = await openDeletionDialog(page, own);
-    await expect(dialog.getByText("このワークスペースから外れます", { exact: true })).toBeVisible();
+    await expect(dialog.getByText("外れる", { exact: true })).toBeVisible();
     await expect(dialog.getByText("あなたしかいないため、ワークスペースごと削除されます", { exact: true })).toBeVisible();
     const remove = dialog.getByRole("button", { name: "アカウントを削除する" });
-    const confirmation = dialog.getByLabel(`確認のため、メールアドレス（${email}）を入力してください`);
+    const confirmation = dialog.getByLabel("メールアドレスを入力して確認");
+    await expect(confirmation).toHaveAttribute("placeholder", email);
     await expect(remove).toBeDisabled();
     await confirmation.fill(uniqueEmail());
     await expect(remove).toBeDisabled();
@@ -314,23 +358,87 @@ test("自分が唯一の管理者のワークスペースにほかのメンバ�
 
     const dialog = await openDeletionDialog(page, ws);
     await expect(dialog.getByText("ほかのメンバーを管理者にしてから削除してください")).toBeVisible();
-    await expect(dialog.getByRole("link", { name: "メンバーの設定" })).toHaveAttribute("href", `/${ws}/settings/members`);
-    await dialog.getByLabel("確認のため、メールアドレス").fill(email);
+    await expect(dialog.getByRole("link", { name: "メンバーの設定を開く" })).toHaveAttribute("href", `/${ws}/settings/members`);
+    await dialog.getByLabel("メールアドレスを入力して確認").fill(email);
     await expect(dialog.getByRole("button", { name: "アカウントを削除する" })).toBeDisabled();
   } finally {
     await otherContext.close();
   }
 });
 
-test("古いセッションでは再ログインの案内が出て削除できない", async ({ page }) => {
+test("削除の確認後に別のメンバーが参加すると、409 で確認内容を更新し同じアカウントに留まる", async ({ page, browser }) => {
+  await devSignIn(page);
   const email = await devSignIn(page);
+  const ws = await createWorkspace(page, "確認後にメンバーが増えるワークスペース");
+  const otherContext = await browser.newContext();
+  try {
+    const other = await otherContext.newPage();
+    const invitation = await invite(page, ws, await devSignIn(other));
+    const dialog = await openDeletionDialog(page, ws);
+    await expect(dialog.getByText("一緒に削除", { exact: true })).toBeVisible();
+    await dialog.getByLabel("メールアドレスを入力して確認").fill(email);
+    const remove = dialog.getByRole("button", { name: "アカウントを削除する" });
+    await expect(remove).toBeEnabled();
+    const cookies = await page.context().cookies();
+
+    await accept(other, invitation.link);
+    const rejected = page.waitForResponse((response) => response.url().endsWith("/api/me") && response.request().method() === "DELETE");
+    await remove.click();
+    expect((await rejected).status()).toBe(409);
+    await expect(dialog.getByRole("alert")).toHaveText(
+      "確認後にメンバーが増えるワークスペース：ほかのメンバーを管理者にしてから削除してください",
+    );
+    await expect(dialog.locator(".pill")).toHaveText("対応が必要");
+    await expect(remove).toBeDisabled();
+    expect((await me(page)).user?.email).toBe(email);
+    expect(await page.context().cookies()).toEqual(cookies);
+  } finally {
+    await otherContext.close();
+  }
+});
+
+test("削除 batch が 409 で取り消されても、同じセッションで確認し直して削除できる", async ({ page }) => {
+  const remaining = await devSignIn(page);
+  const email = await devSignIn(page);
+  const ws = await createWorkspace(page, "削除を再試行するワークスペース");
+  const userId = (await me(page)).user!.id;
+  expect(userId).toMatch(/^[0-9a-f-]+$/i);
+  const dialog = await openDeletionDialog(page, ws);
+  await dialog.getByLabel("メールアドレスを入力して確認").fill(email);
+  const remove = dialog.getByRole("button", { name: "アカウントを削除する" });
+  await expect(remove).toBeEnabled();
+  const cookies = await page.context().cookies();
+
+  // batch 内のワークスペース再検証に失敗した場合と同じ制約エラーを起こす。
+  localD1(`CREATE TRIGGER reject_test_account_deletion BEFORE INSERT ON deleted_users
+    WHEN new.id = '${userId}' BEGIN SELECT RAISE(ABORT, 'NOT NULL constraint failed: deleted_users.deleted_at'); END;`);
+  try {
+    const refreshed = page.waitForResponse((response) => response.url().endsWith("/api/me/deletion"));
+    await remove.click();
+    expect((await refreshed).ok()).toBe(true);
+    await expect(dialog.getByRole("alert")).toHaveText("ワークスペースの状態が変わりました。確認してからもう一度お試しください");
+    await expect(remove).toBeEnabled();
+    expect((await me(page)).user?.email).toBe(email);
+    expect(await page.context().cookies()).toEqual(cookies);
+  } finally {
+    localD1("DROP TRIGGER reject_test_account_deletion");
+  }
+
+  const deleted = page.waitForResponse((response) => response.url().endsWith("/api/me") && response.request().method() === "DELETE");
+  await remove.click();
+  expect((await deleted).ok()).toBe(true);
+  await expect.poll(async () => (await me(page)).user?.email).toBe(remaining);
+});
+
+test("古いセッションでは再ログインの案内が出て削除できない", async ({ page }) => {
+  await devSignIn(page);
   const ws = await createWorkspace(page, "再ログインを確認するワークスペース");
   await json(await page.request.post("/api/dev/age-session", { headers: CLIENT }));
 
   const dialog = await openDeletionDialog(page, ws);
-  await expect(dialog.getByText("安全のため、もう一度ログインしてから削除してください")).toBeVisible();
+  await expect(dialog.getByText("安全のため、もう一度ログインしてください")).toBeVisible();
   await expect(dialog.getByRole("button", { name: "Google でログインし直す" })).toBeVisible();
-  await dialog.getByLabel("確認のため、メールアドレス").fill(email);
+  await expect(dialog.getByLabel("メールアドレスを入力して確認")).toHaveCount(0);
   await expect(dialog.getByRole("button", { name: "アカウントを削除する" })).toBeDisabled();
 });
 
@@ -344,13 +452,19 @@ test("スマホ幅で再ログインから戻ったときに削除ダイアロ�
   await dismissWelcome(page);
 
   const dialog = page.getByTestId("delete-account-dialog");
-  await expect(dialog.getByText("ワークスペースごとの扱い")).toBeVisible();
+  await expect(dialog.getByRole("heading", { name: "ワークスペース", exact: true })).toBeVisible();
   await expect(page).toHaveURL(new RegExp(`${profile}$`));
   const box = (await dialog.boundingBox())!;
   expect(box.x).toBeGreaterThanOrEqual(0);
   expect(box.y).toBeGreaterThanOrEqual(0);
   expect(box.x + box.width).toBeLessThanOrEqual(viewport.width);
   expect(box.y + box.height).toBeLessThanOrEqual(viewport.height);
+  const cards = dialog.locator(".delete-account-card");
+  const removed = (await cards.nth(0).boundingBox())!;
+  const retained = (await cards.nth(1).boundingBox())!;
+  expect(retained.y).toBeGreaterThanOrEqual(removed.y + removed.height);
+  const remove = (await dialog.getByRole("button", { name: "アカウントを削除する" }).boundingBox())!;
+  expect(remove.y + remove.height).toBeLessThanOrEqual(viewport.height);
   await dialog.getByRole("button", { name: "キャンセル" }).click();
   await expect(dialog).toBeHidden();
 });
