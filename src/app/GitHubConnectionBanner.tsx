@@ -1,12 +1,12 @@
 import { useEffect } from "react";
 import { Link } from "react-router";
 import { TriangleAlert } from "lucide-react";
-import { daysUntil, connectionKind, useGitHubConnection } from "../store/githubConnection";
+import { daysUntil, connectionKind, useCurrentGitHubConnection, useGitHubConnection } from "../store/githubConnection";
 import { useIsAdmin } from "./hooks";
 
 /** 管理者にだけ、GitHub の接続が止まっているとき・期限が近いときに出す */
-export function useGitHubBannerKind(): "invalid" | "expiring" | null {
-  const connection = useGitHubConnection((s) => s.connection);
+export function useGitHubBannerKind(ws: string | undefined): "invalid" | "expiring" | null {
+  const connection = useCurrentGitHubConnection(ws);
   const kind = connectionKind(connection);
   return kind === "invalid" || kind === "expiring" ? kind : null;
 }
@@ -27,8 +27,8 @@ export function useLoadGitHubConnection(ws: string | undefined, ready: boolean) 
 }
 
 export function GitHubConnectionBanner({ ws }: { ws: string }) {
-  const kind = useGitHubBannerKind();
-  const connection = useGitHubConnection((s) => s.connection);
+  const kind = useGitHubBannerKind(ws);
+  const connection = useCurrentGitHubConnection(ws);
   const admin = useIsAdmin();
   if (!admin || !kind || !connection) return null;
   const days = daysUntil(connection.expiresAt);

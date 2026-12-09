@@ -7,7 +7,7 @@ import { confirmDialog } from "../../components/ConfirmDialog";
 import { useData } from "../../store/data";
 import { engine } from "../../store/engine";
 import { useTeams } from "../../store/selectors";
-import { daysUntil, connectionKind, useGitHubConnection } from "../../store/githubConnection";
+import { daysUntil, connectionKind, useCurrentGitHubConnection, useGitHubConnection } from "../../store/githubConnection";
 import { toast } from "../../store/ui";
 import { copyText } from "../../lib/utils";
 import { Field, Section } from "./parts";
@@ -21,7 +21,7 @@ export function GitHubSection() {
   const repos = useData((s) => s.githubRepos);
   const states = useData((s) => s.states);
   const [status, setStatus] = useState<GitHubStatus | null>(null);
-  const connection = useGitHubConnection((s) => s.connection);
+  const connection = useCurrentGitHubConnection(wsKey);
   const loadConnection = useGitHubConnection((s) => s.load);
 
   // 管理者だけが接続の状態を取る

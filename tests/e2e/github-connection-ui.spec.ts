@@ -227,6 +227,52 @@ test.describe.serial("GitHub 連携の接続の画面", () => {
     await expect(admin.getByTestId("github-connect-first")).toBeVisible();
   });
 
+  test("ワークスペース A の接続の応答が、B に切り替えたあとに届いても、B には A の接続が出ない", async () => {
+    // A: 期限が 5 日後の接続（帯が出る）。B: 未接続の別のワークスペース
+    const put = await admin.request.put("/api/github/connection", { params: { ws }, headers: CLIENT, data: { token: T3, owner: "acme", expiresAt: Date.now() + 5 * 86_400_000 } });
+    expect(put.ok(), await put.text()).toBeTruthy();
+    const secret = (await connection()).webhookSecret;
+    const created = await admin.request.post("/api/workspaces", { headers: CLIENT, data: { name: `接続画面 B ${Date.now()}` } });
+    expect(created.ok(), await created.text()).toBeTruthy();
+    const wsB = ((await created.json()) as { workspaceKey: string }).workspaceKey;
+
+    const page = await admin.context().newPage();
+    let releaseA: () => void = () => {};
+    const held = new Promise<void>((resolve) => (releaseA = resolve));
+    let aRequested = false;
+    await page.route(
+      (url) => url.pathname === "/api/github/connection" && url.searchParams.get("ws") === ws,
+      async (route) => {
+        if (route.request().method() !== "GET") return route.continue();
+        aRequested = true;
+        const response = await route.fetch();
+        await held;
+        await route.fulfill({ response });
+      },
+    );
+    await page.goto(`/${ws}/settings/workspace`);
+    await dismissWelcome(page);
+    await expect.poll(() => aRequested).toBe(true);
+    // A の応答が止まっている間に、画面の中で B へ切り替える
+    await page.evaluate((to) => {
+      window.history.pushState({}, "", to);
+      window.dispatchEvent(new PopStateEvent("popstate"));
+    }, `/${wsB}/settings/workspace`);
+    await expect(page).toHaveURL(new RegExp(`/${wsB}/settings/workspace$`));
+    await expect(page.getByTestId("github-connection-none")).toBeVisible();
+    // A の応答を通す。B の画面に A の内容は出ない
+    releaseA();
+    await page.waitForTimeout(1000);
+    await expect(page.getByTestId("github-connection-none")).toBeVisible();
+    await expect(page.getByTestId("github-connection-summary")).toHaveCount(0);
+    await expect(page.getByTestId("github-connection-banner")).toHaveCount(0);
+    const text = await page.evaluate(() => document.body.innerText);
+    expect(text).not.toContain("sen-bot");
+    expect(text).not.toContain("…3333");
+    if (secret) expect(await page.content()).not.toContain(secret);
+    await page.close();
+  });
+
   async function connection(): Promise<GitHubConnection> {
     const res = await admin.request.get("/api/github/connection", { params: { ws } });
     expect(res.ok(), await res.text()).toBeTruthy();

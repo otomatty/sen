@@ -158,7 +158,7 @@ export function AppShell() {
   const meSettings = useData((s) => (s.meId ? (s.users[s.meId] as { settings?: { welcomeDismissed?: boolean } })?.settings : undefined));
 
   useLoadGitHubConnection(ws, status === "ready");
-  const githubBanner = useGitHubBannerKind();
+  const githubBanner = useGitHubBannerKind(ws);
 
   useEffect(() => {
     if (!ws) return;

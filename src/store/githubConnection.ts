@@ -14,22 +14,40 @@ interface GitHubConnectionState {
   clear: () => void;
 }
 
+/**
+ * 読み込みの世代。load の開始・set・clear のたびに進め、
+ * 応答が返ったとき世代が変わっていれば捨てる（ワークスペースを切り替えたあとに届く古い応答で上書きしない）
+ */
+let generation = 0;
+
 export const useGitHubConnection = create<GitHubConnectionState>((set) => ({
   wsKey: null,
   connection: null,
   load: async (wsKey) => {
+    const mine = ++generation;
     try {
       const connection = await api<GitHubConnection>(`/api/github/connection?ws=${encodeURIComponent(wsKey)}`);
-      set({ wsKey, connection });
+      if (mine === generation) set({ wsKey, connection });
       return connection;
     } catch {
-      set({ wsKey, connection: null });
+      if (mine === generation) set({ wsKey, connection: null });
       return null;
     }
   },
-  set: (wsKey, connection) => set({ wsKey, connection }),
-  clear: () => set({ wsKey: null, connection: null }),
+  set: (wsKey, connection) => {
+    generation++;
+    set({ wsKey, connection });
+  },
+  clear: () => {
+    generation++;
+    set({ wsKey: null, connection: null });
+  },
 }));
+
+/** 今のワークスペースの接続。ストアが別のワークスペースのものを持っているときは null（まだ読み込んでいない扱い） */
+export function useCurrentGitHubConnection(wsKey: string | undefined): GitHubConnection | null {
+  return useGitHubConnection((s) => (wsKey && s.wsKey === wsKey ? s.connection : null));
+}
 
 /** 期限までの日数（切り上げ）。無期限は null */
 export function daysUntil(expiresAt: number | null, now = Date.now()): number | null {
