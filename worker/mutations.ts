@@ -12,7 +12,7 @@ import {
   parseAllowedDomains,
 } from "../shared/domains";
 import type { ActivityType, IssueRelation, Me, Mutation, NotificationType, RelationType, Role, StateType } from "../shared/types";
-import { auditStatement, recordAudit } from "./audit";
+import { auditStatement, recordInvitationRevocations } from "./audit";
 import { all, first, run, stmt, batch } from "./db";
 import type { WorkspaceRow } from "./env";
 import type { Change } from "./sync";
@@ -1153,12 +1153,14 @@ export async function applyMutation(ctx: MutationCtx, m: Mutation): Promise<void
       assertAdmin(ctx);
       const name = cleanText(a.name, 60, "ワークスペース名");
       const previous = await first<{ name: string }>(db, "SELECT name FROM workspaces WHERE id = ?", ws.id);
-      await run(db, "UPDATE workspaces SET name = ?, updated_at = ? WHERE id = ?", name, now, ws.id);
+      await db.batch([
+        stmt(db, "UPDATE workspaces SET name = ?, updated_at = ? WHERE id = ?", name, now, ws.id),
+        ...(previous && previous.name !== name ? [auditStatement(db, {
+          workspaceId: ws.id, actorId: user.id, via: ctx.via, ip: ctx.ip, now,
+          action: "workspace.rename", data: { from: previous.name, to: name },
+        }, true)] : []),
+      ]);
       touch(ctx, "workspace", ws.id);
-      if (previous && previous.name !== name) {
-        await recordAudit(db, { workspaceId: ws.id, actorId: user.id, via: ctx.via, ip: ctx.ip, now,
-          action: "workspace.rename", data: { from: previous.name, to: name } });
-      }
       return;
     }
 
@@ -1183,26 +1185,30 @@ export async function applyMutation(ctx: MutationCtx, m: Mutation): Promise<void
       const previous = await first<{ allowed_domains: string }>(db, "SELECT allowed_domains FROM workspaces WHERE id = ?", ws.id);
       const from = parseAllowedDomains(previous?.allowed_domains);
       const to = JSON.stringify(domains);
-      await run(db, "UPDATE workspaces SET allowed_domains = ?, updated_at = ? WHERE id = ?", to, now, ws.id);
+      // 許可外になった宛先の、まだ使われていない招待は取り消す。メンバーは残す（許可に戻せば再び使える）
+      const pending = domains.length > 0 ? await all<{ id: string; email: string }>(
+        db,
+        "SELECT id, email FROM invitations WHERE workspace_id = ? AND accepted_at IS NULL AND revoked_at IS NULL",
+        ws.id,
+      ) : [];
+      const restricted = pending.filter((inv) => !isEmailAllowed(inv.email, domains)).map((inv) => inv.id);
+      const auditContext = { workspaceId: ws.id, actorId: user.id, via: ctx.via, ip: ctx.ip, now };
+      const results = await db.batch<{ id: string; email: string }>([
+        stmt(db, "UPDATE workspaces SET allowed_domains = ?, updated_at = ? WHERE id = ?", to, now, ws.id),
+        ...(previous && JSON.stringify(from) !== to ? [auditStatement(db, {
+          ...auditContext, action: "workspace.allowed_domains", data: { from, to: domains },
+        }, true)] : []),
+        ...(restricted.length ? [stmt(db,
+          `UPDATE invitations SET revoked_at = ? WHERE id IN (SELECT value FROM json_each(?))
+           AND accepted_at IS NULL AND revoked_at IS NULL RETURNING id, email`,
+          now, JSON.stringify(restricted),
+        )] : []),
+      ]);
+      if (restricted.length) {
+        await recordInvitationRevocations(db, results.at(-1)?.results ?? [], auditContext, "domain_restricted");
+      }
       ws.allowed_domains = to;
       touch(ctx, "workspace", ws.id);
-      // 許可外になった宛先の、まだ使われていない招待は取り消す。メンバーは残す（許可に戻せば再び使える）
-      if (domains.length > 0) {
-        const pending = await all<{ id: string; email: string }>(
-          db,
-          "SELECT id, email FROM invitations WHERE workspace_id = ? AND accepted_at IS NULL AND revoked_at IS NULL",
-          ws.id,
-        );
-        for (const inv of pending) {
-          if (!isEmailAllowed(inv.email, domains)) {
-            await run(db, "UPDATE invitations SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL", now, inv.id);
-          }
-        }
-      }
-      if (previous && JSON.stringify(from) !== to) {
-        await recordAudit(db, { workspaceId: ws.id, actorId: user.id, via: ctx.via, ip: ctx.ip, now,
-          action: "workspace.allowed_domains", data: { from, to: domains } });
-      }
       return;
     }
 
@@ -1305,26 +1311,32 @@ export async function applyMutation(ctx: MutationCtx, m: Mutation): Promise<void
       const uid = await assertMember(ctx, a.userId);
       if (uid === user.id) fail("自分自身は削除できません");
       const removed = await first<{ email: string }>(db, "SELECT email FROM users WHERE id = ?", uid);
-      await db.batch([
+      const [tokens, grants] = await db.batch<{ name: string }>([
+        stmt(db, "SELECT name FROM api_tokens WHERE workspace_id = ? AND user_id = ? ORDER BY name", ws.id, uid),
+        stmt(db, "SELECT client_name AS name FROM oauth_grants WHERE workspace_id = ? AND user_id = ? ORDER BY client_name", ws.id, uid),
+      ]);
+      const auditContext = { workspaceId: ws.id, actorId: user.id, via: ctx.via, ip: ctx.ip, now };
+      const results = await db.batch<{ id: string; email: string }>([
         stmt(db, "DELETE FROM members WHERE workspace_id = ? AND user_id = ?", ws.id, uid),
-        auditStatement(db, { workspaceId: ws.id, actorId: user.id, via: ctx.via, ip: ctx.ip, now,
-          action: "member.remove", targetType: "user", targetId: uid }, true),
+        auditStatement(db, {
+          ...auditContext, action: "member.remove", targetType: "user", targetId: uid,
+          data: { apiTokens: (tokens.results ?? []).map(({ name }) => name), aiConnections: (grants.results ?? []).map(({ name }) => name) },
+        }, true),
         // このワークスペースで発行した AI 連携トークン、接続、未交換の認可コードも無効にする
         stmt(db, "DELETE FROM api_tokens WHERE workspace_id = ? AND user_id = ?", ws.id, uid),
         db.prepare("DELETE FROM oauth_access_tokens WHERE grant_id IN (SELECT id FROM oauth_grants WHERE workspace_id = ? AND user_id = ?)").bind(ws.id, uid),
         db.prepare("DELETE FROM oauth_refresh_used WHERE grant_id IN (SELECT id FROM oauth_grants WHERE workspace_id = ? AND user_id = ?)").bind(ws.id, uid),
         db.prepare("DELETE FROM oauth_grants WHERE workspace_id = ? AND user_id = ?").bind(ws.id, uid),
         db.prepare("DELETE FROM oauth_codes WHERE workspace_id = ? AND user_id = ?").bind(ws.id, uid),
+        // 外した人あての、まだ使われていない招待も取り消す
+        ...(removed ? [stmt(db,
+          `UPDATE invitations SET revoked_at = ? WHERE workspace_id = ? AND email = ?
+           AND accepted_at IS NULL AND revoked_at IS NULL RETURNING id, email`,
+          now, ws.id, normalizeEmail(removed.email),
+        )] : []),
       ]);
       if (removed) {
-        // 外した人あての、まだ使われていない招待も取り消す
-        await run(
-          db,
-          "UPDATE invitations SET revoked_at = ? WHERE workspace_id = ? AND email = ? AND accepted_at IS NULL AND revoked_at IS NULL",
-          now,
-          ws.id,
-          normalizeEmail(removed.email),
-        );
+        await recordInvitationRevocations(db, results.at(-1)?.results ?? [], auditContext, "member_removed");
       }
       const assigned = await all<Row>(
         db,

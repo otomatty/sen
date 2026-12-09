@@ -20,30 +20,3 @@ export const AUDIT_ACTION_LABELS = {
 
 export type AuditAction = keyof typeof AUDIT_ACTION_LABELS;
 export type AuditPersonStatus = "member" | "left" | "deleted" | "purged";
-
-export interface AuditPerson {
-  id: string;
-  name: string | null;
-  email: string | null;
-  /** 現在のメンバー、離脱済み、アカウント削除済み、保存期間終了のいずれか */
-  status: AuditPersonStatus;
-}
-
-export interface AuditLogEntry {
-  id: string;
-  action: AuditAction;
-  actor: AuditPerson | null;
-  via: string | null;
-  targetType: string | null;
-  targetId: string | null;
-  /** 対象がユーザーのときだけ解決する */
-  targetUser: AuditPerson | null;
-  data: Record<string, unknown>;
-  ipAddress: string | null;
-  createdAt: number;
-}
-
-export interface AuditLogListResponse {
-  entries: AuditLogEntry[];
-  nextCursor: string | null;
-}

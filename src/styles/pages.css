@@ -642,46 +642,6 @@
 .invite-result-email {
   overflow-wrap: anywhere;
 }
-.audit-log-filters {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px 16px;
-  padding: 12px 0;
-}
-.audit-log-filters label {
-  display: grid;
-  gap: 4px;
-  flex: 1 1 12rem;
-  min-width: 0;
-}
-.audit-log-filters select {
-  width: 100%;
-  min-width: 0;
-}
-.audit-log-list {
-  list-style: none;
-  margin: 0;
-  padding: 0;
-}
-.audit-log-row {
-  display: grid;
-  grid-template-columns: 8rem minmax(0, 1fr) minmax(0, 1.4fr);
-  align-items: start;
-  gap: 12px;
-  padding: 12px 0;
-  border-top: 1px solid var(--border);
-  overflow-wrap: anywhere;
-}
-.audit-log-more {
-  padding: 12px 0;
-  border-top: 1px solid var(--border);
-}
-@media (max-width: 600px) {
-  .audit-log-row {
-    grid-template-columns: minmax(0, 1fr);
-    gap: 4px;
-  }
-}
 .members-hint-row {
   display: flex;
   flex-direction: column;

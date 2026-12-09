@@ -2,8 +2,8 @@
 // 変更は同期ログに流す。トークンと secret は保存しない（hook は auto / manual だけ）。
 
 import type { GitHubRepo, GitHubRepoPatch, GitHubStatus, Role } from "../../shared/types";
-import { recordAudit } from "../audit";
-import { all, first, run } from "../db";
+import { auditStatement } from "../audit";
+import { all, first, run, stmt } from "../db";
 import type { Env, WorkspaceRow } from "../env";
 import { MutationError } from "../mutations";
 import { loadEntity, notifyRealtime, writeChanges } from "../sync";
@@ -105,29 +105,19 @@ export async function linkGitHubRepo(
   }
 
   const now = Date.now();
-  await run(
-    env.DB,
-    `INSERT INTO github_repos (
-       team_id, workspace_id, repo_id, full_name, linked_by, linked_at, hook_id,
-       pr_draft_state_id, pr_open_state_id, pr_merged_state_id, created_at, updated_at
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    teamId,
-    ws.id,
-    remote.id,
-    fullName,
-    userId,
-    now,
-    hookId,
-    defaults.draft,
-    defaults.open,
-    defaults.merged,
-    now,
-    now,
-  );
-  await recordAudit(env.DB, {
-    workspaceId: ws.id, actorId: userId, action: "github.repo_link", targetType: "team", targetId: teamId,
-    data: { repo: fullName }, ip, now,
-  });
+  await env.DB.batch([
+    stmt(env.DB,
+      `INSERT INTO github_repos (
+         team_id, workspace_id, repo_id, full_name, linked_by, linked_at, hook_id,
+         pr_draft_state_id, pr_open_state_id, pr_merged_state_id, created_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      teamId, ws.id, remote.id, fullName, userId, now, hookId, defaults.draft, defaults.open, defaults.merged, now, now,
+    ),
+    auditStatement(env.DB, {
+      workspaceId: ws.id, actorId: userId, action: "github.repo_link", targetType: "team", targetId: teamId,
+      data: { repo: fullName }, ip, now,
+    }),
+  ]);
   return publishRepo(env, ws.id, teamId);
 }
 
@@ -141,19 +131,6 @@ export async function updateGitHubRepo(
   const open = await assertState(env.DB, teamId, patch.prOpenStateId);
   const merged = await assertState(env.DB, teamId, patch.prMergedStateId);
   const now = Date.now();
-  const updated = await first<{ team_id: string }>(
-    env.DB,
-    `UPDATE github_repos
-     SET pr_draft_state_id = ?, pr_open_state_id = ?, pr_merged_state_id = ?, updated_at = ?
-     WHERE team_id = ? AND workspace_id = ? AND repo_id = ? RETURNING team_id`,
-    draft === undefined ? row.pr_draft_state_id : draft,
-    open === undefined ? row.pr_open_state_id : open,
-    merged === undefined ? row.pr_merged_state_id : merged,
-    now,
-    teamId,
-    ws.id,
-    row.repo_id,
-  );
   const changes: Record<string, { from: string | null; to: string | null }> = {};
   if (draft !== undefined && draft !== row.pr_draft_state_id) {
     changes.prDraftStateId = { from: row.pr_draft_state_id, to: draft };
@@ -164,12 +141,21 @@ export async function updateGitHubRepo(
   if (merged !== undefined && merged !== row.pr_merged_state_id) {
     changes.prMergedStateId = { from: row.pr_merged_state_id, to: merged };
   }
-  if (updated && Object.keys(changes).length > 0) {
-    await recordAudit(env.DB, {
+  await env.DB.batch([
+    stmt(env.DB,
+      `UPDATE github_repos
+       SET pr_draft_state_id = ?, pr_open_state_id = ?, pr_merged_state_id = ?, updated_at = ?
+       WHERE team_id = ? AND workspace_id = ? AND repo_id = ?`,
+      draft === undefined ? row.pr_draft_state_id : draft,
+      open === undefined ? row.pr_open_state_id : open,
+      merged === undefined ? row.pr_merged_state_id : merged,
+      now, teamId, ws.id, row.repo_id,
+    ),
+    ...(Object.keys(changes).length > 0 ? [auditStatement(env.DB, {
       workspaceId: ws.id, actorId: userId, action: "github.repo_update", targetType: "team", targetId: teamId,
       data: { repo: row.full_name, ...changes }, ip, now,
-    });
-  }
+    }, true)] : []),
+  ]);
   return publishRepo(env, ws.id, teamId);
 }
 
@@ -189,8 +175,13 @@ export async function unlinkGitHubRepo(
   }
   // 先に連携の行を消す。待ちの同期がこのあと紐づけを入れても、条件を満たさず入らない。
   // それより前に入った紐づけは、続く DELETE で消える。
-  const deleted = await first<{ full_name: string }>(env.DB,
-    "DELETE FROM github_repos WHERE team_id = ? AND workspace_id = ? RETURNING full_name", teamId, ws.id);
+  await env.DB.batch([
+    stmt(env.DB, "DELETE FROM github_repos WHERE team_id = ? AND workspace_id = ? AND repo_id = ?", teamId, ws.id, row.repo_id),
+    auditStatement(env.DB, {
+      workspaceId: ws.id, actorId: userId, action: "github.repo_unlink", targetType: "team", targetId: teamId,
+      data: { repo: row.full_name }, ip,
+    }, true),
+  ]);
   const links = await all<{ issue_id: string }>(
     env.DB,
     "SELECT issue_id FROM github_issue_links WHERE workspace_id = ? AND repo_id = ?",
@@ -205,12 +196,6 @@ export async function unlinkGitHubRepo(
     row.repo_id,
   );
   await run(env.DB, "DELETE FROM github_pull_links WHERE workspace_id = ? AND repo_id = ?", ws.id, row.repo_id);
-  if (deleted) {
-    await recordAudit(env.DB, {
-      workspaceId: ws.id, actorId: userId, action: "github.repo_unlink", targetType: "team", targetId: teamId,
-      data: { repo: deleted.full_name }, ip,
-    });
-  }
   const last = await writeChanges(env.DB, ws.id, [
     { entity: "githubRepo", entityId: teamId, op: "delete" },
     ...links.map((link) => ({ entity: "githubLink" as const, entityId: link.issue_id, op: "delete" as const })),

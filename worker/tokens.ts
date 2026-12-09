@@ -5,8 +5,9 @@ import type { Context } from "hono";
 import { apiTokenClientLabel } from "../shared/constants";
 import { isEmailAllowed, parseAllowedDomains } from "../shared/domains";
 import type { ApiTokenClient, ApiTokenCreateRequest, ApiTokenScope, ApiTokenSummary, Me, Role } from "../shared/types";
+import { auditStatement } from "./audit";
 import { randomToken } from "./auth";
-import { all, first, run } from "./db";
+import { all, first, run, stmt } from "./db";
 import type { AppEnv, Env, WorkspaceRow } from "./env";
 import { MutationError } from "./mutations";
 import { toMe } from "./serialize";
@@ -107,9 +108,9 @@ function cleanTokenName(raw: unknown, client: ApiTokenClient): string {
 
 export async function createToken(
   db: D1Database,
-  input: { workspaceId: string; userId: string; req: ApiTokenCreateRequest; now: number },
+  input: { workspaceId: string; userId: string; req: ApiTokenCreateRequest; now: number; ip?: string | null },
 ): Promise<{ summary: ApiTokenSummary; secret: string }> {
-  const { workspaceId, userId, req, now } = input;
+  const { workspaceId, userId, req, now, ip } = input;
   const client = req?.client;
   if (client !== "claude-code" && client !== "cursor" && client !== "vscode" && client !== "other") {
     throw new MutationError("連携先が不正です");
@@ -143,35 +144,46 @@ export async function createToken(
     last_used_at: null,
     expires_at: expiresInDays == null ? null : now + expiresInDays * DAY_MS,
   };
-  await run(
-    db,
-    `INSERT INTO api_tokens
-       (id, workspace_id, user_id, name, client, scope, token_hash, token_hint, created_at, last_used_at, expires_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)`,
-    row.id,
-    workspaceId,
-    userId,
-    row.name,
-    row.client,
-    row.scope,
-    await hashToken(secret),
-    row.token_hint,
-    row.created_at,
-    row.expires_at,
-  );
+  await db.batch([
+    stmt(db,
+      `INSERT INTO api_tokens
+         (id, workspace_id, user_id, name, client, scope, token_hash, token_hint, created_at, last_used_at, expires_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)`,
+      row.id,
+      workspaceId,
+      userId,
+      row.name,
+      row.client,
+      row.scope,
+      await hashToken(secret),
+      row.token_hint,
+      row.created_at,
+      row.expires_at,
+    ),
+    auditStatement(db, {
+      workspaceId, actorId: userId, action: "api_token.create", targetType: "api_token", targetId: id,
+      data: { name }, ip, now,
+    }),
+  ]);
   return { summary: toTokenSummary(row), secret };
 }
 
 /** 自分のトークンだけ削除できる */
-export async function deleteToken(db: D1Database, workspaceId: string, userId: string, id: string): Promise<{ name: string }> {
+export async function deleteToken(
+  db: D1Database, workspaceId: string, userId: string, id: string, ip?: string | null,
+): Promise<{ name: string }> {
   const row = await first<{ name: string }>(
-    db,
-    "DELETE FROM api_tokens WHERE id = ? AND workspace_id = ? AND user_id = ? RETURNING name",
-    id,
-    workspaceId,
-    userId,
+    db, "SELECT name FROM api_tokens WHERE id = ? AND workspace_id = ? AND user_id = ?", id, workspaceId, userId,
   );
   if (!row) throw new MutationError("トークンが見つかりません", 404);
+  const [deleted] = await db.batch([
+    stmt(db, "DELETE FROM api_tokens WHERE id = ? AND workspace_id = ? AND user_id = ?", id, workspaceId, userId),
+    auditStatement(db, {
+      workspaceId, actorId: userId, action: "api_token.delete", targetType: "api_token", targetId: id,
+      data: { name: row.name }, ip,
+    }, true),
+  ]);
+  if (!deleted.meta.changes) throw new MutationError("トークンが見つかりません", 404);
   return row;
 }
 

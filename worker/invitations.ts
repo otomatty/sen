@@ -20,8 +20,8 @@ import type {
   Role,
 } from "../shared/types";
 import { getSession, randomToken } from "./auth";
-import { auditStatement, recordAudit, requestIp } from "./audit";
-import { all, first, run } from "./db";
+import { auditStatement, recordInvitationRevocations, requestIp } from "./audit";
+import { all, first, stmt } from "./db";
 import { sendInvitationEmail, emailEnabled } from "./email";
 import type { AppEnv } from "./env";
 import { notifyRealtime, writeChanges } from "./sync";
@@ -92,14 +92,19 @@ async function readJson<T>(c: Context): Promise<T> {
 }
 
 /** 同じアドレスへの未承諾の招待を取り消す（再送は作り直す） */
-async function revokePending(db: D1Database, workspaceId: string, email: string, now: number) {
-  await run(
+async function revokePending(c: Context<AppEnv>, workspaceId: string, email: string, now: number) {
+  const db = c.env.DB;
+  const revoked = await all<{ id: string; email: string }>(
     db,
-    "UPDATE invitations SET revoked_at = ? WHERE workspace_id = ? AND email = ? AND accepted_at IS NULL AND revoked_at IS NULL",
+    `UPDATE invitations SET revoked_at = ? WHERE workspace_id = ? AND email = ?
+     AND accepted_at IS NULL AND revoked_at IS NULL RETURNING id, email`,
     now,
     workspaceId,
     email,
   );
+  await recordInvitationRevocations(db, revoked, {
+    workspaceId, actorId: c.get("user").id, ip: requestIp(c), now,
+  }, "replaced");
 }
 
 /** 有効な未承諾の招待の数。emails を渡したときは、そのアドレス宛てのものだけ数える */
@@ -131,23 +136,17 @@ async function issueInvitation(c: Context<AppEnv>, email: string, role: Role, re
   const token = randomToken(32);
   const createdAt = Date.now();
   const expiresAt = createdAt + INVITE_TTL;
-  await run(
-    db,
-    `INSERT INTO invitations (id, workspace_id, email, role, token_hash, invited_by, created_at, expires_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-    id,
-    ws.id,
-    email,
-    role,
-    await hashToken(token),
-    user.id,
-    createdAt,
-    expiresAt,
-  );
-  await recordAudit(db, {
-    workspaceId: ws.id, actorId: user.id, action: resend ? "invitation.resend" : "invitation.create",
-    targetType: "invitation", targetId: id, data: resend ? { email } : { email, role }, ip: requestIp(c), now: createdAt,
-  });
+  await db.batch([
+    stmt(db,
+      `INSERT INTO invitations (id, workspace_id, email, role, token_hash, invited_by, created_at, expires_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      id, ws.id, email, role, await hashToken(token), user.id, createdAt, expiresAt,
+    ),
+    auditStatement(db, {
+      workspaceId: ws.id, actorId: user.id, action: resend ? "invitation.resend" : "invitation.create",
+      targetType: "invitation", targetId: id, data: resend ? { email } : { email, role }, ip: requestIp(c), now: createdAt,
+    }),
+  ]);
   const origin = publicOrigin(c);
   const link = `${origin}/invite/${token}`;
   const sent = await sendInvitationEmail(c.env, db, ws.id, {
@@ -257,7 +256,7 @@ export async function createInvitations(c: Context<AppEnv>) {
 
   const results: InvitationIssued[] = [];
   for (const email of emails) {
-    await revokePending(db, ws.id, email, now);
+    await revokePending(c, ws.id, email, now);
     results.push(await issueInvitation(c, email, role));
   }
   return c.json({ results } satisfies InvitationCreateResponse);
@@ -283,7 +282,7 @@ export async function resendInvitation(c: Context<AppEnv>) {
   if (pending - replacing + 1 > MAX_PENDING) {
     return err(c, `未承諾の招待は${MAX_PENDING}件までです`);
   }
-  await revokePending(c.env.DB, ws.id, row.email, now);
+  await revokePending(c, ws.id, row.email, now);
   return c.json(await issueInvitation(c, row.email, asRole(row.role), true));
 }
 
@@ -292,19 +291,19 @@ export async function deleteInvitation(c: Context<AppEnv>) {
   if (denied) return denied;
   const ws = c.get("workspace");
   const now = Date.now();
-  const row = await first<{ id: string; email: string }>(
-    c.env.DB,
-    `UPDATE invitations SET revoked_at = ? WHERE id = ? AND workspace_id = ?
-     AND accepted_at IS NULL AND revoked_at IS NULL RETURNING id, email`,
-    now,
-    routeParam(c, "id"),
-    ws.id,
-  );
+  const db = c.env.DB;
+  const id = routeParam(c, "id");
+  const pending = "id = ? AND workspace_id = ? AND accepted_at IS NULL AND revoked_at IS NULL";
+  const row = await first<{ email: string }>(db, `SELECT email FROM invitations WHERE ${pending}`, id, ws.id);
   if (!row) return err(c, "招待が見つかりません", 404);
-  await recordAudit(c.env.DB, {
-    workspaceId: ws.id, actorId: c.get("user").id, action: "invitation.revoke", targetType: "invitation",
-    targetId: row.id, data: { email: row.email }, ip: requestIp(c), now,
-  });
+  const [revoked] = await db.batch([
+    stmt(db, `UPDATE invitations SET revoked_at = ? WHERE ${pending}`, now, id, ws.id),
+    auditStatement(db, {
+      workspaceId: ws.id, actorId: c.get("user").id, action: "invitation.revoke", targetType: "invitation",
+      targetId: id, data: { email: row.email }, ip: requestIp(c), now,
+    }, true),
+  ]);
+  if (!revoked.meta.changes) return err(c, "招待が見つかりません", 404);
   return c.json({ ok: true });
 }
 
@@ -351,18 +350,19 @@ async function acceptInvitation(c: Context<AppEnv>, row: InviteRow | null) {
   if (!isEmailAllowed(user.email, domains)) return err(c, domainMessage(domains), 403);
   const db = c.env.DB;
   const role = asRole(row.role);
+  const accepted = "EXISTS (SELECT 1 FROM invitations WHERE id = ? AND accepted_by = ? AND accepted_at = ?)";
   const [updated] = await db.batch([
     db.prepare(
       "UPDATE invitations SET accepted_at = ?, accepted_by = ? WHERE id = ? AND accepted_at IS NULL AND revoked_at IS NULL AND expires_at > ?",
     ).bind(now, user.id, row.id, now),
     db.prepare(
       `INSERT OR IGNORE INTO members (workspace_id, user_id, role, created_at)
-       SELECT ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM invitations WHERE id = ? AND accepted_by = ? AND accepted_at = ?)`,
+       SELECT ?, ?, ?, ? WHERE ${accepted}`,
     ).bind(row.workspace_id, user.id, role, now, row.id, user.id, now),
     auditStatement(db, {
       workspaceId: row.workspace_id, actorId: user.id, action: "member.join", targetType: "user", targetId: user.id,
       data: { role, invitationId: row.id }, ip: requestIp(c), now,
-    }, true),
+    }, [accepted, row.id, user.id, now]),
   ]);
   if (updated.meta.changes === 0) return err(c, INVALID_INVITE, 404);
   const last = await writeChanges(c.env.DB, row.workspace_id, [{ entity: "user", entityId: user.id, op: "upsert" }]);

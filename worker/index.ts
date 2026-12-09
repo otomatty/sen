@@ -55,9 +55,13 @@ export default {
     );
     // 7日より前の利用回数（日本時間の日付。YYYY-MM-DD なので文字列の比較で足りる）
     await run(env.DB, "DELETE FROM assistant_usage WHERE day < ?", addDays(todayYmd(), -7));
-    const auditNow = Date.now();
-    await run(env.DB, "DELETE FROM audit_logs WHERE created_at < ?", auditNow - AUDIT_RETENTION_MS);
-    await run(env.DB, "DELETE FROM deleted_users WHERE purge_after <= ?", auditNow);
+    try {
+      const auditNow = Date.now();
+      await run(env.DB, "DELETE FROM audit_logs WHERE created_at < ?", auditNow - AUDIT_RETENTION_MS);
+      await run(env.DB, "DELETE FROM deleted_users WHERE purge_after <= ?", auditNow);
+    } catch (e) {
+      console.error("audit cleanup failed", e instanceof Error ? e.name : "error");
+    }
     try {
       await cleanupOAuth(env.DB, Date.now());
     } catch (e) {

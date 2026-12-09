@@ -1,6 +1,8 @@
 import { Hono } from "hono";
 import type { Context, MiddlewareHandler } from "hono";
 import { APIError } from "better-auth/api";
+import type { AuditAction } from "../shared/audit";
+import { auditPage, buildAuditQuery, type AuditRow } from "../shared/audit-query";
 import { AVATAR_COLORS } from "../shared/constants";
 import type {
   ApiTokenCreateRequest,
@@ -16,7 +18,7 @@ import type {
 } from "../shared/types";
 import { isEmailAllowed, parseAllowedDomains } from "../shared/domains";
 import { workspaceAccess } from "./access";
-import { listAuditLogs, recordAudit, requestIp } from "./audit";
+import { recordAudit, requestIp } from "./audit";
 import { MAX_ACCOUNTS, forwardCookies, getAuth, getSession, getSessionUser, isGoogleConfigured } from "./auth";
 import { all, ensureMigrated, first, run } from "./db";
 import type { AppEnv, WorkspaceRow } from "./env";
@@ -295,8 +297,6 @@ export function createApp() {
     return c.json({ ok: true, workspaceKey: ws.urlKey });
   });
 
-  app.get("/audit-logs", requireUser, requireWorkspace, listAuditLogs);
-
   // ---------------- 招待（メール指定。管理者だけが発行・再送・取り消しできる） ----------------
   app.get("/invitations", requireUser, requireWorkspace, listInvitations);
   app.post("/invitations", requireUser, requireWorkspace, createInvitations);
@@ -446,10 +446,7 @@ export function createApp() {
       userId,
       req,
       now,
-    });
-    await recordAudit(c.env.DB, {
-      workspaceId, actorId: userId, action: "api_token.create", targetType: "api_token", targetId: summary.id,
-      data: { name: summary.name }, ip: requestIp(c), now,
+      ip: requestIp(c),
     });
     const body: ApiTokenCreateResponse = { token: summary, secret, mcpUrl: `${publicOrigin(c)}/api/mcp` };
     return c.json(body);
@@ -459,11 +456,7 @@ export function createApp() {
     const workspaceId = c.get("workspace").id;
     const userId = c.get("user").id;
     const id = c.req.param("id");
-    const { name } = await deleteToken(c.env.DB, workspaceId, userId, id);
-    await recordAudit(c.env.DB, {
-      workspaceId, actorId: userId, action: "api_token.delete", targetType: "api_token", targetId: id,
-      data: { name }, ip: requestIp(c),
-    });
+    await deleteToken(c.env.DB, workspaceId, userId, id, requestIp(c));
     return c.json({ ok: true });
   });
 
@@ -535,6 +528,26 @@ export function createApp() {
   }
 
   // ---------------- 開発用 ----------------
+  app.get("/dev/audit-logs", async (c, next) => {
+    if (c.env.DEV_TOOLS !== "1") return err(c, "無効です", 404);
+    await next();
+  }, requireUser, async (c) => {
+    const { ws, accountOnly, actor, action, since, until, limit: rawLimit, before } = c.req.query();
+    const integer = (value: string | undefined) => value === undefined ? undefined : /^-?\d+$/.test(value) ? Number(value) : NaN;
+    const limit = integer(rawLimit);
+    let sql: string;
+    try {
+      if (accountOnly !== undefined && accountOnly !== "1") throw new Error("アカウント単位は accountOnly=1 で指定してください");
+      ({ sql } = buildAuditQuery({
+        workspace: ws, accountOnly: accountOnly === "1", actor, action: action as AuditAction | undefined,
+        since: integer(since), until: integer(until), limit, before,
+      }));
+    } catch (e) {
+      return err(c, e instanceof Error ? e.message : "監査ログの絞り込みが不正です");
+    }
+    return c.json(auditPage(await all<AuditRow>(c.env.DB, sql), limit));
+  });
+
   app.post("/dev/github/reconcile", requireUser, requireWorkspace, async (c) => {
     if (c.env.DEV_TOOLS !== "1") return err(c, "無効です", 404);
     await requestWorkspaceGitHubReconcile(c.env, c.get("workspace"));

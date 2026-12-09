@@ -1,6 +1,8 @@
+import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { expect, test, type APIRequestContext, type Page } from "@playwright/test";
-import type { AuditLogListResponse } from "../../shared/audit";
+import type { AuditAction } from "../../shared/audit";
+import { auditPage, buildAuditQuery } from "../../shared/audit-query";
 import type { InvitationCreateResponse, MutateResponse } from "../../shared/types";
 import { devSignIn, dismissWelcome, uniqueEmail } from "./helpers";
 
@@ -16,7 +18,7 @@ async function createWorkspace(page: Page) {
   const me = await page.request.get("/api/me");
   expect(me.ok(), await me.text()).toBeTruthy();
   const { user: { id } } = (await me.json()) as { user: { id: string } };
-  return { ws, actor: { id, name, email, status: "member" } };
+  return { ws, actor: { actor_id: id, actor_name: name, actor_email: email, actor_status: "member" } };
 }
 
 async function rename(request: APIRequestContext, ws: string, name: string) {
@@ -42,12 +44,12 @@ async function invite(request: APIRequestContext, ws: string, email: string) {
 }
 
 async function list(request: APIRequestContext, ws: string, params: Record<string, string> = {}) {
-  const result = await request.get("/api/audit-logs", { params: { ws, ...params } });
+  const result = await request.get("/api/dev/audit-logs", { params: { ws, ...params } });
   expect(result.ok(), await result.text()).toBeTruthy();
-  return (await result.json()) as AuditLogListResponse;
+  return (await result.json()) as ReturnType<typeof auditPage>;
 }
 
-test("管理者が名前の変更と招待を新しい順に確認できる", async ({ page }) => {
+test("名前の変更と招待が新しい順に記録される", async ({ page }) => {
   const { ws, actor } = await createWorkspace(page);
   const name = "変更後のワークスペース";
   await rename(page.request, ws, name);
@@ -58,12 +60,14 @@ test("管理者が名前の変更と招待を新しい順に確認できる", as
   const { entries } = await list(page.request, ws);
   expect(entries.map((entry) => entry.action)).toEqual(["invitation.create", "workspace.rename", "workspace.create"]);
   expect(entries[0]).toMatchObject({
-    actor, targetType: "invitation", targetId: invitation.id, targetUser: null, data: { email, role: "member" },
+    ...actor, workspace_name: name, workspace_url_key: ws, target_type: "invitation", target_id: invitation.id, target_status: null,
   });
-  expect(entries[1]).toMatchObject({ actor, data: { from: WORKSPACE_NAME, to: name } });
+  expect(JSON.parse(entries[0].data)).toEqual({ email, role: "member" });
+  expect(entries[1]).toMatchObject(actor);
+  expect(JSON.parse(entries[1].data)).toEqual({ from: WORKSPACE_NAME, to: name });
 });
 
-test("一般メンバーは監査ログを取得できない", async ({ page, browser }) => {
+test("招待の承諾が記録される", async ({ page, browser }) => {
   const { ws } = await createWorkspace(page);
   const email = uniqueEmail("audit-member");
   const { link, invitation } = await invite(page.request, ws, email);
@@ -75,16 +79,13 @@ test("一般メンバーは監査ログを取得できない", async ({ page, br
     const joined = await member.request.post(`/api/invite/${token}/accept`, { headers: CLIENT, data: {} });
     expect(joined.ok(), await joined.text()).toBeTruthy();
 
-    const denied = await member.request.get("/api/audit-logs", { params: { ws } });
-    expect(denied.status()).toBe(403);
-    expect(await denied.json()).toEqual({ error: "監査ログは管理者だけが見られます" });
-
-    const { entries } = await list(page.request, ws, { action: "member.join" });
+    const { entries } = await list(member.request, ws, { action: "member.join" });
     expect(entries).toHaveLength(1);
     expect(entries[0]).toMatchObject({
-      actor: { email, status: "member" }, targetType: "user", data: { role: "member", invitationId: invitation.id },
+      actor_email: email, actor_status: "member", target_type: "user",
+      target_id: entries[0].actor_id, target_name: "一般 メンバー", target_email: email, target_status: "member",
     });
-    expect(entries[0].actor).toEqual(entries[0].targetUser);
+    expect(JSON.parse(entries[0].data)).toEqual({ role: "member", invitationId: invitation.id });
   } finally {
     await context.close();
   }
@@ -94,9 +95,10 @@ test("操作と実行者で絞り込み、カーソルで 1 件ずつ取得で�
   const { ws, actor } = await createWorkspace(page);
   await invite(page.request, ws, uniqueEmail("audit-first"));
   await invite(page.request, ws, uniqueEmail("audit-second"));
-  const filters = { action: "invitation.create", actor: actor.id };
+  const filters = { action: "invitation.create", actor: actor.actor_id };
   const all = await list(page.request, ws, filters);
   expect(all.entries).toHaveLength(2);
+  expect(await list(page.request, ws, { ...filters, actor: actor.actor_email })).toEqual(all);
   expect(all.entries.every((entry) => entry.action === "invitation.create")).toBe(true);
   expect((await list(page.request, ws, { ...filters, actor: randomUUID() })).entries).toEqual([]);
 
@@ -106,66 +108,76 @@ test("操作と実行者で絞り込み、カーソルで 1 件ずつ取得で�
   const second = await list(page.request, ws, { ...filters, limit: "1", before: first.nextCursor! });
   expect(second).toEqual({ entries: [all.entries[1]], nextCursor: null });
 
-  const invalid = await page.request.get("/api/audit-logs", { params: { ws, action: "toString" } });
+  const invalid = await page.request.get("/api/dev/audit-logs", { params: { ws, action: "toString" } });
   expect(invalid.status()).toBe(400);
 });
 
-test("管理者は設定で名前の変更を確認し、招待で絞り込める", async ({ page }) => {
+test("招待の差し替えとドメイン制限による取り消しが記録される", async ({ page }) => {
   const { ws, actor } = await createWorkspace(page);
-  const name = "変更後のワークスペース";
-  const inviteEmail = uniqueEmail("audit-filter");
-  await invite(page.request, ws, inviteEmail);
+  const email = uniqueEmail("audit-revoke", "outside.example.com");
+  const original = await invite(page.request, ws, email);
+  const replacement = await invite(page.request, ws, email);
+
+  const response = await page.request.post("/api/mutate", {
+    params: { ws },
+    headers: CLIENT,
+    data: {
+      ops: [{ clientId: randomUUID(), mutation: { type: "workspace.setAllowedDomains", args: { domains: ["example.com"] } } }],
+    },
+  });
+  expect(response.ok(), await response.text()).toBeTruthy();
+  expect(((await response.json()) as MutateResponse).results[0]).toMatchObject({ ok: true });
+
+  const { entries } = await list(page.request, ws, { action: "invitation.revoke" });
+  expect(entries).toHaveLength(2);
+  expect(entries.every((entry) => entry.actor_id === actor.actor_id)).toBe(true);
+  const reasons = Object.fromEntries(entries.map(({ target_id, data }) => [target_id, JSON.parse(data)]));
+  expect(reasons).toEqual({
+    [original.invitation.id]: { email, reason: "replaced" },
+    [replacement.invitation.id]: { email, reason: "domain_restricted" },
+  });
+});
+
+test("通常の API は管理者にも監査ログを返さない", async ({ page }) => {
+  const { ws } = await createWorkspace(page);
+  const response = await page.request.get("/api/audit-logs", { params: { ws } });
+  expect(response.status()).toBe(404);
+});
+
+test("管理者の設定ナビゲーションに監査ログは表示されない", async ({ page }) => {
+  const { ws } = await createWorkspace(page);
   await page.goto(`/${ws}/settings`);
   await dismissWelcome(page);
 
-  const workspaceName = page.locator(".settings-content").getByRole("textbox");
-  await expect(workspaceName).toHaveValue(WORKSPACE_NAME);
-  await workspaceName.fill(name);
-  const mutation = page.waitForResponse((response) => {
-    const request = response.request();
-    if (new URL(response.url()).pathname !== "/api/mutate" || request.method() !== "POST") return false;
-    const { ops } = request.postDataJSON() as { ops: { mutation: { type: string } }[] };
-    return ops.some(({ mutation }) => mutation.type === "workspace.update");
-  });
-  await workspaceName.blur();
-  expect((await mutation).ok()).toBeTruthy();
-
-  await page.getByRole("link", { name: "監査ログ" }).click();
-  await expect(page.getByRole("heading", { name: "監査ログ" })).toBeVisible();
-  const renameRow = page.getByRole("listitem").filter({ hasText: "名前を変更" });
-  await expect(renameRow.getByText(`${WORKSPACE_NAME} → ${name}`, { exact: true })).toBeVisible();
-  await expect(renameRow.getByText(actor.name, { exact: true })).toBeVisible();
-
-  await page.getByRole("combobox", { name: "操作" }).selectOption({ label: "招待" });
-  const inviteRow = page.getByRole("listitem").filter({ hasText: inviteEmail });
-  await expect(inviteRow.getByText("招待", { exact: true })).toBeVisible();
-  await expect(renameRow).toHaveCount(0);
+  await expect(page.getByRole("link", { name: "全般" })).toBeVisible();
+  await expect(page.getByRole("link", { name: "監査ログ", exact: true })).toHaveCount(0);
 });
 
-test("一般メンバーの設定に監査ログは表示されず、URL を開いても取得しない", async ({ page, browser }) => {
-  const { ws } = await createWorkspace(page);
-  const email = uniqueEmail("audit-member-settings");
-  const { link } = await invite(page.request, ws, email);
-  const token = new URL(link).pathname.split("/").at(-1);
-  const context = await browser.newContext();
-  try {
-    const member = await context.newPage();
-    await devSignIn(member, { email, name: "一般 メンバー" });
-    const joined = await member.request.post(`/api/invite/${token}/accept`, { headers: CLIENT, data: {} });
-    expect(joined.ok(), await joined.text()).toBeTruthy();
+test("運用 CLI でローカル D1 に記録した操作を読める", async ({ page }, testInfo) => {
+  const { ws, actor } = await createWorkspace(page);
+  const name = "CLI で確認するワークスペース";
+  await rename(page.request, ws, name);
+  const persist = testInfo.config.webServer?.env?.SEN_PERSIST_DIR;
+  expect(persist).toBeTruthy();
+  const output = execFileSync("bun", [
+    "run", "audit-log", "--", "--json", "--workspace", ws, "--local", "--persist-to", persist!,
+  ], { encoding: "utf8", timeout: 30_000 });
+  const { entries } = JSON.parse(output) as ReturnType<typeof auditPage>;
+  expect(entries[0]).toMatchObject({ ...actor, action: "workspace.rename", workspace_url_key: ws });
+  expect(JSON.parse(entries[0].data)).toEqual({ from: WORKSPACE_NAME, to: name });
+});
 
-    const auditRequests: string[] = [];
-    member.on("request", (request) => {
-      if (new URL(request.url()).pathname === "/api/audit-logs") auditRequests.push(request.url());
-    });
-    await member.goto(`/${ws}/settings`);
-    await expect(member.getByRole("link", { name: "全般" })).toBeVisible();
-    await expect(member.getByRole("link", { name: "監査ログ" })).toHaveCount(0);
-
-    await member.goto(`/${ws}/settings/audit`);
-    await expect(member.getByText("監査ログは管理者だけが見られます")).toBeVisible();
-    expect(auditRequests).toHaveLength(0);
-  } finally {
-    await context.close();
-  }
+test("監査ログの検索条件を検証し、単一の SELECT を組み立てる", () => {
+  expect(() => buildAuditQuery({ workspace: "invalid'key" })).toThrow("URL キー");
+  expect(() => buildAuditQuery({ actor: "o'neil@example.com" })).toThrow("UUID またはメールアドレス");
+  expect(() => buildAuditQuery({ action: "toString" as AuditAction })).toThrow("操作");
+  expect(() => buildAuditQuery({ workspace: "acme", accountOnly: true })).toThrow("同時に指定できません");
+  expect(() => buildAuditQuery({ before: "2026.bad-id" })).toThrow("カーソル");
+  expect(() => buildAuditQuery({ limit: 501 })).toThrow("1〜500");
+  const { sql } = buildAuditQuery({
+    workspace: "acme", actor: "user@example.com", action: "member.remove", since: 1, until: 200,
+    limit: 1, before: `100.${randomUUID()}`,
+  });
+  expect(sql).toMatch(/^SELECT /);
+  expect(sql).not.toContain(";");
 });
