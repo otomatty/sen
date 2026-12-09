@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { Link, NavLink, useParams } from "react-router";
-import { ChevronLeft, ChevronRight, Download, LayoutGrid, Plus, RefreshCw, SlidersHorizontal, Sparkles, Tag, Trash2, User, Users } from "lucide-react";
+import { ChevronLeft, ChevronRight, Download, LayoutGrid, Plus, RefreshCw, ScrollText, SlidersHorizontal, Sparkles, Tag, Trash2, User, Users } from "lucide-react";
 import type { StateType } from "../../../shared/types";
 import { AVATAR_COLORS, PALETTE, STATE_TYPES } from "../../../shared/constants";
 import { useData } from "../../store/data";
@@ -31,6 +31,7 @@ import { confirmDialog } from "../../components/ConfirmDialog";
 import { applyUpdate, installApp, isIOS, usePWA } from "../../app/pwa";
 import type { Me } from "../../../shared/types";
 import { AiSettings } from "./AiSettings";
+import { AuditLogSettings } from "./AuditLogSettings";
 import { GitHubSection } from "./GitHubSettings";
 import { Field, Section } from "./parts";
 import { MembersSettings } from "./MembersSettings";
@@ -554,6 +555,7 @@ const SETTINGS_NAV_ICONS = {
   labels: Tag,
   teams: LayoutGrid,
   trash: Trash2,
+  audit: ScrollText,
 } as const;
 
 export function SettingsPage() {
@@ -562,6 +564,7 @@ export function SettingsPage() {
   const hasSection = sectionParam !== undefined;
   const p = useWsPath();
   const teams = useTeams();
+  const admin = useIsAdmin();
   useDocumentTitle("設定");
   const isDemo = typeof __SEN_DEMO__ !== "undefined" && __SEN_DEMO__;
   const accountItems = isDemo
@@ -578,6 +581,7 @@ export function SettingsPage() {
         ["labels", "ラベル"],
         ["teams", "チーム"],
         ["trash", "削除した課題"],
+        ...(admin ? ([["audit", "監査ログ"]] as const) : []),
       ],
     ],
   ] as const;
@@ -651,6 +655,7 @@ export function SettingsPage() {
           {section === "labels" && <LabelsSettings />}
           {section === "teams" && <TeamsSettings />}
           {section === "trash" && <TrashSettings />}
+          {section === "audit" && <AuditLogSettings />}
           {section === "team" && id && <TeamSettings key={id} teamId={id} />}
         </div>
       </div>
