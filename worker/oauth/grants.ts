@@ -1,6 +1,7 @@
 import type { Context } from "hono";
 import { isEmailAllowed, parseAllowedDomains } from "../../shared/domains";
 import type { AiConnectionsResponse, ApiTokenScope, OAuthGrantSummary, Role } from "../../shared/types";
+import { auditStatement, requestIp } from "../audit";
 import { all, first, run, stmt } from "../db";
 import type { AppEnv, WorkspaceRow } from "../env";
 import { MutationError } from "../mutations";
@@ -30,11 +31,12 @@ export async function isGrantMember(db: D1Database, workspaceId: string, userId:
 }
 
 /** 接続と、それに属する全アクセストークンを一緒に失効させる */
-export async function deleteGrant(db: D1Database, id: string): Promise<void> {
+export async function deleteGrant(db: D1Database, id: string, audit?: D1PreparedStatement): Promise<void> {
   await db.batch([
     stmt(db, "DELETE FROM oauth_access_tokens WHERE grant_id = ?", id),
     stmt(db, "DELETE FROM oauth_refresh_used WHERE grant_id = ?", id),
     stmt(db, "DELETE FROM oauth_grants WHERE id = ?", id),
+    ...(audit ? [audit] : []),
   ]);
 }
 
@@ -73,9 +75,18 @@ export async function listConnections(c: Context<AppEnv>): Promise<Response> {
 }
 
 export async function deleteConnection(c: Context<AppEnv>): Promise<Response> {
-  const row = await first<{ id: string }>(c.env.DB, "SELECT id FROM oauth_grants WHERE id = ? AND workspace_id = ? AND user_id = ?", c.req.param("id") ?? "", c.get("workspace").id, c.get("user").id);
+  const db = c.env.DB;
+  const workspaceId = c.get("workspace").id;
+  const actorId = c.get("user").id;
+  const row = await first<{ id: string; client_name: string }>(
+    db, "SELECT id, client_name FROM oauth_grants WHERE id = ? AND workspace_id = ? AND user_id = ?",
+    c.req.param("id") ?? "", workspaceId, actorId,
+  );
   if (!row) throw new MutationError("接続が見つかりません", 404);
-  await deleteGrant(c.env.DB, row.id);
+  await deleteGrant(db, row.id, auditStatement(db, {
+    workspaceId, actorId, action: "ai_connection.delete", targetType: "oauth_grant", targetId: row.id,
+    data: { clientName: row.client_name }, ip: requestIp(c),
+  }, true));
   return c.json({ ok: true });
 }
 

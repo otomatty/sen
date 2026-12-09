@@ -2,7 +2,8 @@
 // 変更は同期ログに流す。トークンと secret は保存しない（hook は auto / manual だけ）。
 
 import type { GitHubRepo, GitHubRepoPatch, GitHubStatus, Role } from "../../shared/types";
-import { all, first, run } from "../db";
+import { auditStatement } from "../audit";
+import { all, first, run, stmt } from "../db";
 import type { Env, WorkspaceRow } from "../env";
 import { MutationError } from "../mutations";
 import { loadEntity, notifyRealtime, writeChanges } from "../sync";
@@ -49,6 +50,7 @@ export async function linkGitHubRepo(
   role: Role,
   origin: string,
   body: { teamId?: unknown; repo?: unknown },
+  ip?: string | null,
 ): Promise<GitHubRepo> {
   assertAdmin(role);
   const cfg = requireTarget(env, ws);
@@ -103,50 +105,63 @@ export async function linkGitHubRepo(
   }
 
   const now = Date.now();
-  await run(
-    env.DB,
-    `INSERT INTO github_repos (
-       team_id, workspace_id, repo_id, full_name, linked_by, linked_at, hook_id,
-       pr_draft_state_id, pr_open_state_id, pr_merged_state_id, created_at, updated_at
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    teamId,
-    ws.id,
-    remote.id,
-    fullName,
-    userId,
-    now,
-    hookId,
-    defaults.draft,
-    defaults.open,
-    defaults.merged,
-    now,
-    now,
-  );
+  await env.DB.batch([
+    stmt(env.DB,
+      `INSERT INTO github_repos (
+         team_id, workspace_id, repo_id, full_name, linked_by, linked_at, hook_id,
+         pr_draft_state_id, pr_open_state_id, pr_merged_state_id, created_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      teamId, ws.id, remote.id, fullName, userId, now, hookId, defaults.draft, defaults.open, defaults.merged, now, now,
+    ),
+    auditStatement(env.DB, {
+      workspaceId: ws.id, actorId: userId, action: "github.repo_link", targetType: "team", targetId: teamId,
+      data: { repo: fullName }, ip, now,
+    }),
+  ]);
   return publishRepo(env, ws.id, teamId);
 }
 
-export async function updateGitHubRepo(env: Env, ws: WorkspaceRow, role: Role, teamId: string, patch: GitHubRepoPatch): Promise<GitHubRepo> {
+export async function updateGitHubRepo(
+  env: Env, ws: WorkspaceRow, role: Role, teamId: string, patch: GitHubRepoPatch, userId: string, ip?: string | null,
+): Promise<GitHubRepo> {
   assertAdmin(role);
   requireTarget(env, ws);
   const row = await repoRow(env.DB, ws.id, teamId);
   const draft = await assertState(env.DB, teamId, patch.prDraftStateId);
   const open = await assertState(env.DB, teamId, patch.prOpenStateId);
   const merged = await assertState(env.DB, teamId, patch.prMergedStateId);
-  await run(
-    env.DB,
-    `UPDATE github_repos
-     SET pr_draft_state_id = ?, pr_open_state_id = ?, pr_merged_state_id = ?, updated_at = ?
-     WHERE team_id = ?`,
-    draft === undefined ? row.pr_draft_state_id : draft,
-    open === undefined ? row.pr_open_state_id : open,
-    merged === undefined ? row.pr_merged_state_id : merged,
-    Date.now(),
-    teamId,
-  );
+  const now = Date.now();
+  const changes: Record<string, { from: string | null; to: string | null }> = {};
+  if (draft !== undefined && draft !== row.pr_draft_state_id) {
+    changes.prDraftStateId = { from: row.pr_draft_state_id, to: draft };
+  }
+  if (open !== undefined && open !== row.pr_open_state_id) {
+    changes.prOpenStateId = { from: row.pr_open_state_id, to: open };
+  }
+  if (merged !== undefined && merged !== row.pr_merged_state_id) {
+    changes.prMergedStateId = { from: row.pr_merged_state_id, to: merged };
+  }
+  await env.DB.batch([
+    stmt(env.DB,
+      `UPDATE github_repos
+       SET pr_draft_state_id = ?, pr_open_state_id = ?, pr_merged_state_id = ?, updated_at = ?
+       WHERE team_id = ? AND workspace_id = ? AND repo_id = ?`,
+      draft === undefined ? row.pr_draft_state_id : draft,
+      open === undefined ? row.pr_open_state_id : open,
+      merged === undefined ? row.pr_merged_state_id : merged,
+      now, teamId, ws.id, row.repo_id,
+    ),
+    ...(Object.keys(changes).length > 0 ? [auditStatement(env.DB, {
+      workspaceId: ws.id, actorId: userId, action: "github.repo_update", targetType: "team", targetId: teamId,
+      data: { repo: row.full_name, ...changes }, ip, now,
+    }, true)] : []),
+  ]);
   return publishRepo(env, ws.id, teamId);
 }
 
-export async function unlinkGitHubRepo(env: Env, ws: WorkspaceRow, role: Role, teamId: string): Promise<void> {
+export async function unlinkGitHubRepo(
+  env: Env, ws: WorkspaceRow, role: Role, teamId: string, userId: string | null = null, ip?: string | null,
+): Promise<void> {
   assertAdmin(role);
   const cfg = requireTarget(env, ws);
   const row = await repoRow(env.DB, ws.id, teamId);
@@ -160,7 +175,13 @@ export async function unlinkGitHubRepo(env: Env, ws: WorkspaceRow, role: Role, t
   }
   // 先に連携の行を消す。待ちの同期がこのあと紐づけを入れても、条件を満たさず入らない。
   // それより前に入った紐づけは、続く DELETE で消える。
-  await run(env.DB, "DELETE FROM github_repos WHERE team_id = ? AND workspace_id = ?", teamId, ws.id);
+  await env.DB.batch([
+    stmt(env.DB, "DELETE FROM github_repos WHERE team_id = ? AND workspace_id = ? AND repo_id = ?", teamId, ws.id, row.repo_id),
+    auditStatement(env.DB, {
+      workspaceId: ws.id, actorId: userId, action: "github.repo_unlink", targetType: "team", targetId: teamId,
+      data: { repo: row.full_name }, ip,
+    }, true),
+  ]);
   const links = await all<{ issue_id: string }>(
     env.DB,
     "SELECT issue_id FROM github_issue_links WHERE workspace_id = ? AND repo_id = ?",

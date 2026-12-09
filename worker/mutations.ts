@@ -11,6 +11,7 @@ import {
   normalizeEmail,
 } from "../shared/domains";
 import type { ActivityType, IssueRelation, Me, Mutation, NotificationType, RelationType, Role, StateType } from "../shared/types";
+import { auditStatement, invitationRevocationAuditStatement, workspaceChangeAuditStatement } from "./audit";
 import { all, first, run, stmt, batch } from "./db";
 import type { WorkspaceRow } from "./env";
 import type { Change } from "./sync";
@@ -40,6 +41,7 @@ export interface MutationCtx {
   changes: Change[];
   /** AI ツール（MCP）からの操作のとき、そのツールの名前。履歴・コメント・通知に記録する */
   via?: string | null;
+  ip?: string | null;
   /**
    * サーバーの GitHub 同期だけが付ける。クライアントのミューテーション引数では指定できない。
    * 設定されているとき、comment.create は github_author に author を保存し、@名前 のメンションは検出しない。
@@ -1149,7 +1151,10 @@ export async function applyMutation(ctx: MutationCtx, m: Mutation): Promise<void
     case "workspace.update": {
       assertAdmin(ctx);
       const name = cleanText(a.name, 60, "ワークスペース名");
-      await run(db, "UPDATE workspaces SET name = ?, updated_at = ? WHERE id = ?", name, now, ws.id);
+      await db.batch([
+        workspaceChangeAuditStatement(db, { workspaceId: ws.id, actorId: user.id, via: ctx.via, ip: ctx.ip, now }, "workspace.rename", name),
+        stmt(db, "UPDATE workspaces SET name = ?, updated_at = ? WHERE id = ?", name, now, ws.id),
+      ]);
       touch(ctx, "workspace", ws.id);
       return;
     }
@@ -1172,22 +1177,27 @@ export async function applyMutation(ctx: MutationCtx, m: Mutation): Promise<void
         const mine = emailDomain(user.email);
         if (!domains.includes(mine)) fail(`あなたのメールアドレスのドメイン（${mine}）を含めてください`);
       }
-      await run(db, "UPDATE workspaces SET allowed_domains = ?, updated_at = ? WHERE id = ?", JSON.stringify(domains), now, ws.id);
-      ws.allowed_domains = JSON.stringify(domains);
-      touch(ctx, "workspace", ws.id);
+      const to = JSON.stringify(domains);
       // 許可外になった宛先の、まだ使われていない招待は取り消す。メンバーは残す（許可に戻せば再び使える）
-      if (domains.length > 0) {
-        const pending = await all<{ id: string; email: string }>(
-          db,
-          "SELECT id, email FROM invitations WHERE workspace_id = ? AND accepted_at IS NULL AND revoked_at IS NULL",
-          ws.id,
-        );
-        for (const inv of pending) {
-          if (!isEmailAllowed(inv.email, domains)) {
-            await run(db, "UPDATE invitations SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL", now, inv.id);
-          }
-        }
-      }
+      const pending = domains.length > 0 ? await all<{ id: string; email: string }>(
+        db,
+        "SELECT id, email FROM invitations WHERE workspace_id = ? AND accepted_at IS NULL AND revoked_at IS NULL",
+        ws.id,
+      ) : [];
+      const restricted = pending.filter((inv) => !isEmailAllowed(inv.email, domains)).map((inv) => inv.id);
+      const revokeWhere = "id IN (SELECT value FROM json_each(?))";
+      const revokeParams = [JSON.stringify(restricted)];
+      const auditContext = { workspaceId: ws.id, actorId: user.id, via: ctx.via, ip: ctx.ip, now };
+      await db.batch([
+        workspaceChangeAuditStatement(db, auditContext, "workspace.allowed_domains", to),
+        stmt(db, "UPDATE workspaces SET allowed_domains = ?, updated_at = ? WHERE id = ?", to, now, ws.id),
+        ...(restricted.length ? [
+          invitationRevocationAuditStatement(db, revokeWhere, revokeParams, auditContext, "domain_restricted"),
+          stmt(db, `UPDATE invitations SET revoked_at = ? WHERE ${revokeWhere} AND accepted_at IS NULL AND revoked_at IS NULL`, now, ...revokeParams),
+        ] : []),
+      ]);
+      ws.allowed_domains = to;
+      touch(ctx, "workspace", ws.id);
       return;
     }
 
@@ -1259,7 +1269,10 @@ export async function applyMutation(ctx: MutationCtx, m: Mutation): Promise<void
 
     case "member.update": {
       assertAdmin(ctx);
-      const uid = await assertMember(ctx, a.userId);
+      const uid: string = a.userId;
+      assertId(uid);
+      const previous = await first<{ role: string }>(db, "SELECT role FROM members WHERE workspace_id = ? AND user_id = ?", ws.id, uid);
+      if (!previous) fail("メンバーが見つかりません", 404);
       if (!["admin", "member"].includes(a.role)) fail("権限が不正です");
       if (uid === user.id && a.role !== "admin") {
         const admins = await first<{ c: number }>(
@@ -1269,7 +1282,15 @@ export async function applyMutation(ctx: MutationCtx, m: Mutation): Promise<void
         );
         if ((admins?.c ?? 0) <= 1) fail("管理者が1人もいなくなるため変更できません");
       }
-      await run(db, "UPDATE members SET role = ? WHERE workspace_id = ? AND user_id = ?", a.role, ws.id, uid);
+      if (previous.role !== a.role) {
+        await db.batch([
+          stmt(db, "UPDATE members SET role = ? WHERE workspace_id = ? AND user_id = ? AND role != ?", a.role, ws.id, uid, a.role),
+          auditStatement(db, {
+            workspaceId: ws.id, actorId: user.id, via: ctx.via, ip: ctx.ip, now,
+            action: "member.role_change", targetType: "user", targetId: uid, data: { from: previous.role, to: a.role },
+          }, true),
+        ]);
+      }
       touch(ctx, "user", uid);
       return;
     }
@@ -1279,26 +1300,31 @@ export async function applyMutation(ctx: MutationCtx, m: Mutation): Promise<void
       const uid = await assertMember(ctx, a.userId);
       if (uid === user.id) fail("自分自身は削除できません");
       const removed = await first<{ email: string }>(db, "SELECT email FROM users WHERE id = ?", uid);
-      await run(db, "DELETE FROM members WHERE workspace_id = ? AND user_id = ?", ws.id, uid);
-      // このワークスペースで発行した AI 連携トークンも無効にする
-      await run(db, "DELETE FROM api_tokens WHERE workspace_id = ? AND user_id = ?", ws.id, uid);
-      // メンバーの接続と未交換の認可コードも無効にする
+      const [tokens, grants] = await db.batch<{ name: string }>([
+        stmt(db, "SELECT name FROM api_tokens WHERE workspace_id = ? AND user_id = ? ORDER BY name", ws.id, uid),
+        stmt(db, "SELECT client_name AS name FROM oauth_grants WHERE workspace_id = ? AND user_id = ? ORDER BY client_name", ws.id, uid),
+      ]);
+      const auditContext = { workspaceId: ws.id, actorId: user.id, via: ctx.via, ip: ctx.ip, now };
+      const revokeWhere = "workspace_id = ? AND email = ?";
+      const revokeParams = removed ? [ws.id, normalizeEmail(removed.email)] : null;
       await db.batch([
+        stmt(db, "DELETE FROM members WHERE workspace_id = ? AND user_id = ?", ws.id, uid),
+        auditStatement(db, {
+          ...auditContext, action: "member.remove", targetType: "user", targetId: uid,
+          data: { apiTokens: (tokens.results ?? []).map(({ name }) => name), aiConnections: (grants.results ?? []).map(({ name }) => name) },
+        }, true),
+        // このワークスペースで発行した AI 連携トークン、接続、未交換の認可コードも無効にする
+        stmt(db, "DELETE FROM api_tokens WHERE workspace_id = ? AND user_id = ?", ws.id, uid),
         db.prepare("DELETE FROM oauth_access_tokens WHERE grant_id IN (SELECT id FROM oauth_grants WHERE workspace_id = ? AND user_id = ?)").bind(ws.id, uid),
         db.prepare("DELETE FROM oauth_refresh_used WHERE grant_id IN (SELECT id FROM oauth_grants WHERE workspace_id = ? AND user_id = ?)").bind(ws.id, uid),
         db.prepare("DELETE FROM oauth_grants WHERE workspace_id = ? AND user_id = ?").bind(ws.id, uid),
         db.prepare("DELETE FROM oauth_codes WHERE workspace_id = ? AND user_id = ?").bind(ws.id, uid),
-      ]);
-      if (removed) {
         // 外した人あての、まだ使われていない招待も取り消す
-        await run(
-          db,
-          "UPDATE invitations SET revoked_at = ? WHERE workspace_id = ? AND email = ? AND accepted_at IS NULL AND revoked_at IS NULL",
-          now,
-          ws.id,
-          normalizeEmail(removed.email),
-        );
-      }
+        ...(revokeParams ? [
+          invitationRevocationAuditStatement(db, revokeWhere, revokeParams, auditContext, "member_removed"),
+          stmt(db, `UPDATE invitations SET revoked_at = ? WHERE ${revokeWhere} AND accepted_at IS NULL AND revoked_at IS NULL`, now, ...revokeParams),
+        ] : []),
+      ]);
       const assigned = await all<Row>(
         db,
         "SELECT id FROM issues WHERE workspace_id = ? AND assignee_id = ?",

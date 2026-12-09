@@ -1,8 +1,12 @@
 import { Hono } from "hono";
 import type { Context, MiddlewareHandler } from "hono";
+import { serialize } from "hono/utils/cookie";
 import { APIError } from "better-auth/api";
+import type { AuditAction } from "../shared/audit";
+import { auditPage, buildAuditQuery, type AuditRow } from "../shared/audit-query";
 import { AVATAR_COLORS } from "../shared/constants";
 import type {
+  AccountDeletionPreview,
   ApiTokenCreateRequest,
   ApiTokenCreateResponse,
   ApiTokenListResponse,
@@ -14,10 +18,12 @@ import type {
   Mutation,
   ProgressStartedResponse,
 } from "../shared/types";
-import { isEmailAllowed, parseAllowedDomains } from "../shared/domains";
+import { isEmailAllowed, normalizeEmail, parseAllowedDomains } from "../shared/domains";
 import { workspaceAccess } from "./access";
+import { auditStatement, DELETED_USER_RETENTION_MS, invitationRevocationAuditStatement, requestIp } from "./audit";
 import { MAX_ACCOUNTS, forwardCookies, getAuth, getSession, getSessionUser, isGoogleConfigured } from "./auth";
-import { all, ensureMigrated, first, run } from "./db";
+import { runCleanupJob, runDueCleanupJobs, type CleanupJob } from "./cleanup-jobs";
+import { all, ensureMigrated, first, run, stmt } from "./db";
 import type { AppEnv, WorkspaceRow } from "./env";
 import { applyMutation, MutationError, type MutationCtx } from "./mutations";
 import { createWorkspace, seedDemo } from "./seed";
@@ -37,7 +43,9 @@ import {
   toUser,
   toWorkspace,
 } from "./serialize";
-import { getLastSyncId, notifyRealtime, readChanges, writeChanges } from "./sync";
+import { getLastSyncId, notifyRealtime, readChanges, writeChanges, type Change } from "./sync";
+import { USER_REFS } from "./user-refs";
+import { oauthGrantTokenDeleteStatements, workspaceDeleteStatements } from "./workspace-delete";
 import { applyOAuthCors } from "./oauth/cors";
 import { registerClient } from "./oauth/clients";
 import { registerAuthorization } from "./oauth/authorize";
@@ -64,6 +72,12 @@ import { linkGitHubRepo, readGitHubStatus, unlinkGitHubRepo, updateGitHubRepo } 
 import { scheduleGoogleChat } from "./google-chat/schedule";
 import { googleChatSettings } from "./google-chat/settings";
 
+declare module "hono" {
+  interface ContextVariableMap {
+    authSession: { token: string; createdAt: Date };
+  }
+}
+
 function err(c: Context, message: string, status = 400) {
   return c.json({ error: message }, status as 400);
 }
@@ -83,6 +97,224 @@ function accountSwitched(c: Context<AppEnv>, userId: string): Response | null {
     return c.json({ error: "別のアカウントに切り替わりました。読み込み直します", code: "account-switched" }, 409);
   }
   return null;
+}
+
+export const ACCOUNT_DELETION_FRESH_MS = 24 * 60 * 60 * 1000;
+
+const INVALID_DELETION_CONFIRMATION = "確認した内容がありません。画面を開き直してください";
+const DELETION_WORKSPACES_CHANGED = "ワークスペースの状態が変わりました。確認してからもう一度お試しください";
+
+const DELETION_WORKSPACES = `
+  WITH memberships AS (
+    SELECT w.id, w.name, w.url_key AS urlKey, m.role,
+      (SELECT COUNT(*) FROM members WHERE workspace_id = w.id) AS memberCount,
+      EXISTS (SELECT 1 FROM members WHERE workspace_id = w.id AND role = 'admin' AND user_id != m.user_id) AS otherAdmin,
+      EXISTS (SELECT 1 FROM github_repos WHERE workspace_id = w.id) AS hasGitHub
+    FROM members m JOIN workspaces w ON w.id = m.workspace_id WHERE m.user_id = ?
+  ), deletion_workspaces AS (
+    SELECT id, name, urlKey, role, memberCount, CASE
+      WHEN memberCount = 1 AND hasGitHub THEN 'blocked'
+      WHEN memberCount = 1 THEN 'delete_workspace'
+      WHEN role = 'admin' AND NOT otherAdmin THEN 'blocked'
+      ELSE 'leave'
+    END AS outcome FROM memberships
+  )`;
+
+async function deletionWorkspaces(db: D1Database, userId: string): Promise<AccountDeletionPreview["workspaces"]> {
+  const rows = await all<AccountDeletionPreview["workspaces"][number]>(
+    db, `${DELETION_WORKSPACES} SELECT * FROM deletion_workspaces ORDER BY name, id`, userId,
+  );
+  return rows.map((row) => row.outcome === "blocked" ? {
+    ...row,
+    reason: row.memberCount === 1
+      ? "GitHub 連携を解除してから削除してください"
+      : "ほかのメンバーを管理者にしてから削除してください",
+  } : row);
+}
+
+function deletionBlockedMessage(workspaces: AccountDeletionPreview["workspaces"]) {
+  return workspaces.filter(({ outcome }) => outcome === "blocked")
+    .map(({ name, reason }) => `${name}：${reason}`).join("\n");
+}
+
+function isDeletionSessionFresh(c: Context<AppEnv>) {
+  return Date.now() - new Date(c.get("authSession").createdAt).getTime() <= ACCOUNT_DELETION_FRESH_MS;
+}
+
+const hasSubscriber = (column: string) => `EXISTS (SELECT 1 FROM json_each(${column}) WHERE value = ?)`;
+
+function userRefDeleteStatements(db: D1Database, userId: string, now: number): D1PreparedStatement[] {
+  return USER_REFS.flatMap(({ table, column, onAccountDelete }) => {
+    switch (onAccountDelete) {
+      case "delete":
+        return [stmt(db, `DELETE FROM ${table} WHERE ${column} = ?`, userId)];
+      case "null":
+        return [stmt(db, `UPDATE ${table} SET ${column} = NULL, updated_at = ? WHERE ${column} = ?`, now, userId)];
+      case "json_remove":
+        return [stmt(db,
+          `UPDATE ${table} SET ${column} = (SELECT json_group_array(value) FROM json_each(${column}) WHERE value IS NOT ?),
+           updated_at = ? WHERE ${hasSubscriber(column)}`, userId, now, userId,
+        )];
+      case "keep":
+        return [];
+    }
+  });
+}
+
+async function signOutDeletedAccount(c: Context<AppEnv>, remainingTokens: string[], deletedTokens: Set<string>) {
+  const auth = getAuth(c);
+  const headers = c.req.raw.headers;
+  for (const sessionToken of remainingTokens) {
+    try {
+      // setActiveSession は切り替え先の署名付き Cookie とセッションを検証する。
+      const switched = await auth.api.setActiveSession({ body: { sessionToken }, headers, returnHeaders: true });
+      const { name, attributes } = (await auth.$context).authCookies.sessionToken;
+      forwardCookies(c, switched.headers);
+      // revokeDeviceSession は削除済みのセッションでは認証できないので、Cookie を直接失効させる。
+      for (const token of deletedTokens) {
+        c.header("set-cookie", serialize(`${name}_multi-${token.toLowerCase()}`, "", {
+          ...attributes, maxAge: 0,
+        }), { append: true });
+      }
+      return;
+    } catch (e) {
+      // 切り替え先が同時にログアウトしていたら、次に残っているアカウントを試す。
+      if (!(e instanceof APIError) || e.statusCode !== 401) throw e;
+    }
+  }
+  const result = await auth.api.signOut({ headers, returnHeaders: true });
+  forwardCookies(c, result.headers);
+}
+
+async function deleteAccount(c: Context<AppEnv>) {
+  const db = c.env.DB;
+  const { id: userId, email } = c.get("user");
+  const body = await readJson<{ confirmEmail?: unknown; workspaces?: unknown } | null>(c);
+  if (typeof body?.confirmEmail !== "string" || body.confirmEmail.toLowerCase() !== email.toLowerCase()) {
+    return err(c, "確認のメールアドレスが一致しません");
+  }
+  if (!Array.isArray(body.workspaces)) return err(c, INVALID_DELETION_CONFIRMATION);
+  const confirmedRows: unknown[] = body.workspaces;
+  const confirmedWorkspaces = new Map<string, "leave" | "delete_workspace">();
+  for (const row of confirmedRows) {
+    if (!row || typeof row !== "object" || !("id" in row) || typeof row.id !== "string" ||
+        !("outcome" in row) || (row.outcome !== "leave" && row.outcome !== "delete_workspace")) {
+      return err(c, INVALID_DELETION_CONFIRMATION);
+    }
+    confirmedWorkspaces.set(row.id, row.outcome);
+  }
+  if (!isDeletionSessionFresh(c)) {
+    return c.json({ error: "安全のため、もう一度ログインしてから削除してください", code: "reauth_required" }, 403);
+  }
+  const workspaces = await deletionWorkspaces(db, userId);
+  const blockedMessage = deletionBlockedMessage(workspaces);
+  if (blockedMessage) return err(c, blockedMessage, 409);
+  if (confirmedRows.length !== workspaces.length ||
+      workspaces.some(({ id, outcome }) => confirmedWorkspaces.get(id) !== outcome)) {
+    return err(c, DELETION_WORKSPACES_CHANGED, 409);
+  }
+
+  const deletedWorkspaces = workspaces.filter(({ outcome }) => outcome === "delete_workspace");
+  const leavingWorkspaceIds = workspaces.filter(({ outcome }) => outcome === "leave").map(({ id }) => id);
+  const groupId = crypto.randomUUID();
+  const auditContext = { actorId: userId, ip: requestIp(c), now: Date.now() };
+  const { now } = auditContext;
+  const userDeletion: Change = { entity: "user", entityId: userId, op: "delete" };
+  const sessions = await getAuth(c).api.listDeviceSessions({ headers: c.req.raw.headers });
+  const remainingTokens: string[] = [];
+  const deletedTokens = new Set([c.get("authSession").token]);
+  for (const { user, session } of sessions) {
+    if (user.id === userId) deletedTokens.add(session.token);
+    else remainingTokens.push(session.token);
+  }
+
+  const outcomes = workspaces.map(({ id, name, outcome }) => ({ id, name, outcome }));
+  const recipientEmail = normalizeEmail(email);
+  try {
+    await db.batch([
+      // プレビュー後の参加・権限変更・GitHub 連携で削除結果が変わった場合は、制約違反で batch 全体を取り消す。
+      stmt(db,
+        `${DELETION_WORKSPACES}, expected AS (
+           SELECT value ->> 'id' AS id, value ->> 'name' AS name, value ->> 'outcome' AS outcome,
+             value ->> 'urlKey' AS urlKey FROM json_each(?)
+         )
+         INSERT INTO deleted_users (id, email, name, github_login, google_sub, deleted_at, purge_after)
+         SELECT account.id, COALESCE(u.email, ''), COALESCE(u.name, ''), u.github_login,
+           (SELECT account_id FROM auth_accounts WHERE user_id = u.id AND provider_id = 'google' LIMIT 1),
+           CASE WHEN u.id IS NOT NULL
+             AND (SELECT COUNT(*) FROM deletion_workspaces) = (SELECT COUNT(*) FROM expected)
+             AND NOT EXISTS (SELECT id, name, outcome, urlKey FROM deletion_workspaces EXCEPT SELECT * FROM expected)
+             THEN ? END, ?
+         FROM (SELECT ? AS id) account LEFT JOIN users u ON u.id = account.id`,
+        userId, JSON.stringify(workspaces), now, now + DELETED_USER_RETENTION_MS, userId,
+      ),
+      auditStatement(db, {
+        ...auditContext, workspaceId: null, action: "account.delete", targetType: "user", targetId: userId,
+        data: { workspaces: outcomes },
+      }, true),
+      ...workspaces.map(({ id, outcome }) => auditStatement(db, {
+        ...auditContext, workspaceId: id, action: "account.delete", targetType: "user", targetId: userId, data: { outcome },
+      })),
+      // 未承諾の招待は取り消しとして監査ログに残し、承諾済みも含めて本人あての招待を消す。
+      invitationRevocationAuditStatement(db, "email = ?", [recipientEmail], { ...auditContext, workspaceId: null }, "account_deleted"),
+      stmt(db, "DELETE FROM invitations WHERE email = ?", recipientEmail),
+      ...oauthGrantTokenDeleteStatements(db, "user_id", userId),
+      // 参照を解除する直前に同期対象を保存する。退出済みのワークスペースに残っていた参照も同期する。
+      stmt(db,
+        `WITH affected(target, change) AS (
+           SELECT value, json(?) FROM json_each(?)
+           UNION ALL
+           SELECT workspace_id, json_object('entity', 'issue', 'entityId', id, 'op', 'upsert')
+           FROM issues WHERE assignee_id = ? OR ${hasSubscriber("subscriber_ids")}
+           UNION ALL
+           SELECT workspace_id, json_object('entity', 'project', 'entityId', id, 'op', 'upsert')
+           FROM projects WHERE lead_id = ?
+         )
+         INSERT INTO cleanup_jobs (id, kind, target, payload, group_id, next_at, created_at)
+         SELECT ? || ':' || target, 'sync', target, json_group_array(json(change)), ?, ?, ?
+         FROM affected WHERE target NOT IN (SELECT value FROM json_each(?)) GROUP BY target`,
+        JSON.stringify(userDeletion), JSON.stringify(leavingWorkspaceIds), userId, userId, userId,
+        groupId, groupId, now, now, JSON.stringify(deletedWorkspaces.map(({ id }) => id)),
+      ),
+      ...userRefDeleteStatements(db, userId, now),
+      stmt(db, "DELETE FROM sync_log WHERE entity = 'user' AND entity_id = ?", userId),
+      ...deletedWorkspaces.flatMap(({ id, name, urlKey }) => [
+        ...workspaceDeleteStatements(db, id),
+        auditStatement(db, {
+          ...auditContext, workspaceId: id, action: "workspace.delete", data: { name, urlKey, reason: "account_deleted" },
+        }),
+        stmt(db,
+          "INSERT INTO cleanup_jobs (id, kind, target, group_id, next_at, created_at) VALUES (?, 'r2_workspace', ?, ?, ?, ?)",
+          crypto.randomUUID(), id, groupId, now, now,
+        ),
+      ]),
+      stmt(db, "DELETE FROM users WHERE id = ?", userId),
+      stmt(db, "DELETE FROM auth_users WHERE id = ?", userId),
+    ]);
+  } catch (e) {
+    if (e instanceof Error && e.message.includes("NOT NULL constraint failed: deleted_users.deleted_at")) {
+      const current = await deletionWorkspaces(db, userId);
+      return err(c, deletionBlockedMessage(current) || DELETION_WORKSPACES_CHANGED, 409);
+    }
+    throw e;
+  }
+
+  try {
+    const jobs = await all<CleanupJob>(db, "SELECT * FROM cleanup_jobs WHERE group_id = ? AND next_at <= ?", groupId, Date.now());
+    for (const job of jobs) {
+      if (job.kind === "r2_workspace") c.executionCtx.waitUntil(runCleanupJob(c.env, job));
+    }
+    await Promise.all(jobs.filter(({ kind }) => kind === "sync").map((job) => runCleanupJob(c.env, job)));
+  } catch (e) {
+    console.error("account deletion cleanup could not start", groupId, e);
+  }
+  try {
+    await signOutDeletedAccount(c, remainingTokens, deletedTokens);
+  } catch (e) {
+    // 削除は確定済み。セッションの行も消えているので、Cookie が残っても次のリクエストでログアウト扱いになる。
+    console.error(e);
+  }
+  return c.json({ ok: true });
 }
 
 export function createApp() {
@@ -116,6 +348,7 @@ export function createApp() {
     if (switched) return switched;
     c.set("user", session.user);
     c.set("emailVerified", session.emailVerified);
+    c.set("authSession", session.authSession);
     await next();
   };
 
@@ -177,6 +410,15 @@ export function createApp() {
     const defaultWorkspaceId = stored && workspaces.some((w) => w.id === stored) ? stored : null;
     return c.json({ user, workspaces, invitations, defaultWorkspaceId });
   });
+
+  app.get("/me/deletion", requireUser, async (c) => {
+    const { id, email } = c.get("user");
+    const workspaces = await deletionWorkspaces(c.env.DB, id);
+    return c.json({
+      email, sessionFresh: isDeletionSessionFresh(c), canDelete: !deletionBlockedMessage(workspaces), workspaces,
+    } satisfies AccountDeletionPreview);
+  });
+  app.delete("/me", requireUser, deleteAccount);
 
   // 既定のワークスペース。users.settings はワークスペースのスナップショットに入るため、users の列に保存する。
   app.post("/me/default-workspace", requireUser, async (c) => {
@@ -291,7 +533,11 @@ export function createApp() {
     const user = c.get("user");
     // どのワークスペースにも所属していない＝初回。画面側（NewWorkspacePage の firstTime）と同じ条件
     const member = await first<{ x: number }>(c.env.DB, "SELECT 1 AS x FROM members WHERE user_id = ? LIMIT 1", user.id);
-    const ws = await createWorkspace(c.env.DB, { name, ownerId: user.id, withSamples: !member });
+    const db = c.env.DB;
+    const ws = await createWorkspace(db, {
+      name, ownerId: user.id, withSamples: !member,
+      extra: (workspaceId) => [auditStatement(db, { workspaceId, actorId: user.id, action: "workspace.create", ip: requestIp(c) })],
+    });
     return c.json({ ok: true, workspaceKey: ws.urlKey });
   });
 
@@ -401,6 +647,7 @@ export function createApp() {
       ws: c.get("workspace"),
       user: c.get("user"),
       role: c.get("role"),
+      ip: requestIp(c),
       now: Date.now(),
       changes: [],
     };
@@ -436,18 +683,25 @@ export function createApp() {
 
   app.post("/tokens", requireUser, requireWorkspace, async (c) => {
     const req = await readJson<ApiTokenCreateRequest>(c);
+    const workspaceId = c.get("workspace").id;
+    const userId = c.get("user").id;
+    const now = Date.now();
     const { summary, secret } = await createToken(c.env.DB, {
-      workspaceId: c.get("workspace").id,
-      userId: c.get("user").id,
+      workspaceId,
+      userId,
       req,
-      now: Date.now(),
+      now,
+      ip: requestIp(c),
     });
     const body: ApiTokenCreateResponse = { token: summary, secret, mcpUrl: `${publicOrigin(c)}/api/mcp` };
     return c.json(body);
   });
 
   app.delete("/tokens/:id", requireUser, requireWorkspace, async (c) => {
-    await deleteToken(c.env.DB, c.get("workspace").id, c.get("user").id, c.req.param("id"));
+    const workspaceId = c.get("workspace").id;
+    const userId = c.get("user").id;
+    const id = c.req.param("id");
+    await deleteToken(c.env.DB, workspaceId, userId, id, requestIp(c));
     return c.json({ ok: true });
   });
 
@@ -472,18 +726,18 @@ export function createApp() {
 
   app.post("/github/repos", requireUser, requireWorkspace, async (c) => {
     const body = await readJson<{ teamId?: unknown; repo?: unknown }>(c);
-    const repo = await linkGitHubRepo(c.env, c.get("workspace"), c.get("user").id, c.get("role"), publicOrigin(c), body);
+    const repo = await linkGitHubRepo(c.env, c.get("workspace"), c.get("user").id, c.get("role"), publicOrigin(c), body, requestIp(c));
     return c.json({ repo });
   });
 
   app.patch("/github/repos/:teamId", requireUser, requireWorkspace, async (c) => {
     const patch = await readJson<GitHubRepoPatch>(c);
-    const repo = await updateGitHubRepo(c.env, c.get("workspace"), c.get("role"), c.req.param("teamId"), patch);
+    const repo = await updateGitHubRepo(c.env, c.get("workspace"), c.get("role"), c.req.param("teamId"), patch, c.get("user").id, requestIp(c));
     return c.json({ repo });
   });
 
   app.delete("/github/repos/:teamId", requireUser, requireWorkspace, async (c) => {
-    await unlinkGitHubRepo(c.env, c.get("workspace"), c.get("role"), c.req.param("teamId"));
+    await unlinkGitHubRepo(c.env, c.get("workspace"), c.get("role"), c.req.param("teamId"), c.get("user").id, requestIp(c));
     return c.json({ ok: true });
   });
 
@@ -520,6 +774,39 @@ export function createApp() {
   }
 
   // ---------------- 開発用 ----------------
+  const requireDevTools: MiddlewareHandler<AppEnv> = async (c, next) => {
+    if (c.env.DEV_TOOLS !== "1") return err(c, "無効です", 404);
+    await next();
+  };
+  app.post("/dev/age-session", requireDevTools, requireUser, async (c) => {
+    const createdAt = new Date(Date.now() - ACCOUNT_DELETION_FRESH_MS - 60 * 60 * 1000).toISOString();
+    await run(c.env.DB, "UPDATE auth_sessions SET created_at = ? WHERE token = ?", createdAt, c.get("authSession").token);
+    return c.json({ ok: true });
+  });
+  app.get("/dev/cleanup-jobs", requireDevTools, requireUser, async (c) => {
+    return c.json({ jobs: await all<CleanupJob>(c.env.DB, "SELECT * FROM cleanup_jobs ORDER BY next_at, id") });
+  });
+  app.post("/dev/cleanup-jobs/run", requireDevTools, requireUser, async (c) => {
+    await runDueCleanupJobs(c.env, true);
+    return c.json({ ok: true });
+  });
+  app.get("/dev/audit-logs", requireDevTools, requireUser, async (c) => {
+    const { ws, accountOnly, actor, action, since, until, limit: rawLimit, before } = c.req.query();
+    const integer = (value: string | undefined) => value === undefined ? undefined : /^-?\d+$/.test(value) ? Number(value) : NaN;
+    const limit = integer(rawLimit);
+    let sql: string;
+    try {
+      if (accountOnly !== undefined && accountOnly !== "1") throw new Error("アカウント単位は accountOnly=1 で指定してください");
+      ({ sql } = buildAuditQuery({
+        workspace: ws, accountOnly: accountOnly === "1", actor, action: action as AuditAction | undefined,
+        since: integer(since), until: integer(until), limit, before,
+      }));
+    } catch (e) {
+      return err(c, e instanceof Error ? e.message : "監査ログの絞り込みが不正です");
+    }
+    return c.json(auditPage(await all<AuditRow>(c.env.DB, sql), limit));
+  });
+
   app.post("/dev/github/reconcile", requireUser, requireWorkspace, async (c) => {
     if (c.env.DEV_TOOLS !== "1") return err(c, "無効です", 404);
     await requestWorkspaceGitHubReconcile(c.env, c.get("workspace"));

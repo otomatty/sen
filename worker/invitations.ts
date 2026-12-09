@@ -20,7 +20,8 @@ import type {
   Role,
 } from "../shared/types";
 import { getSession, randomToken } from "./auth";
-import { all, first, run } from "./db";
+import { auditStatement, invitationRevocationAuditStatement, requestIp } from "./audit";
+import { all, first, stmt } from "./db";
 import { sendInvitationEmail, emailEnabled } from "./email";
 import type { AppEnv } from "./env";
 import { notifyRealtime, writeChanges } from "./sync";
@@ -91,14 +92,16 @@ async function readJson<T>(c: Context): Promise<T> {
 }
 
 /** 同じアドレスへの未承諾の招待を取り消す（再送は作り直す） */
-async function revokePending(db: D1Database, workspaceId: string, email: string, now: number) {
-  await run(
-    db,
-    "UPDATE invitations SET revoked_at = ? WHERE workspace_id = ? AND email = ? AND accepted_at IS NULL AND revoked_at IS NULL",
-    now,
-    workspaceId,
-    email,
-  );
+async function revokePending(c: Context<AppEnv>, workspaceId: string, email: string, now: number) {
+  const db = c.env.DB;
+  const where = "workspace_id = ? AND email = ?";
+  const params = [workspaceId, email];
+  await db.batch([
+    invitationRevocationAuditStatement(db, where, params, {
+      workspaceId, actorId: c.get("user").id, ip: requestIp(c), now,
+    }, "replaced"),
+    stmt(db, `UPDATE invitations SET revoked_at = ? WHERE ${where} AND accepted_at IS NULL AND revoked_at IS NULL`, now, ...params),
+  ]);
 }
 
 /** 有効な未承諾の招待の数。emails を渡したときは、そのアドレス宛てのものだけ数える */
@@ -122,7 +125,7 @@ async function countOpenInvitations(
 }
 
 /** 招待を 1 件作る。メールを送れたときは email_sent_at が入っている。リンクはこの戻り値にだけ載る */
-async function issueInvitation(c: Context<AppEnv>, email: string, role: Role): Promise<InvitationIssued> {
+async function issueInvitation(c: Context<AppEnv>, email: string, role: Role, resend = false): Promise<InvitationIssued> {
   const db = c.env.DB;
   const ws = c.get("workspace");
   const user = c.get("user");
@@ -130,19 +133,17 @@ async function issueInvitation(c: Context<AppEnv>, email: string, role: Role): P
   const token = randomToken(32);
   const createdAt = Date.now();
   const expiresAt = createdAt + INVITE_TTL;
-  await run(
-    db,
-    `INSERT INTO invitations (id, workspace_id, email, role, token_hash, invited_by, created_at, expires_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-    id,
-    ws.id,
-    email,
-    role,
-    await hashToken(token),
-    user.id,
-    createdAt,
-    expiresAt,
-  );
+  await db.batch([
+    stmt(db,
+      `INSERT INTO invitations (id, workspace_id, email, role, token_hash, invited_by, created_at, expires_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      id, ws.id, email, role, await hashToken(token), user.id, createdAt, expiresAt,
+    ),
+    auditStatement(db, {
+      workspaceId: ws.id, actorId: user.id, action: resend ? "invitation.resend" : "invitation.create",
+      targetType: "invitation", targetId: id, data: resend ? { email } : { email, role }, ip: requestIp(c), now: createdAt,
+    }),
+  ]);
   const origin = publicOrigin(c);
   const link = `${origin}/invite/${token}`;
   const sent = await sendInvitationEmail(c.env, db, ws.id, {
@@ -252,7 +253,7 @@ export async function createInvitations(c: Context<AppEnv>) {
 
   const results: InvitationIssued[] = [];
   for (const email of emails) {
-    await revokePending(db, ws.id, email, now);
+    await revokePending(c, ws.id, email, now);
     results.push(await issueInvitation(c, email, role));
   }
   return c.json({ results } satisfies InvitationCreateResponse);
@@ -278,22 +279,28 @@ export async function resendInvitation(c: Context<AppEnv>) {
   if (pending - replacing + 1 > MAX_PENDING) {
     return err(c, `未承諾の招待は${MAX_PENDING}件までです`);
   }
-  await revokePending(c.env.DB, ws.id, row.email, now);
-  return c.json(await issueInvitation(c, row.email, asRole(row.role)));
+  await revokePending(c, ws.id, row.email, now);
+  return c.json(await issueInvitation(c, row.email, asRole(row.role), true));
 }
 
 export async function deleteInvitation(c: Context<AppEnv>) {
   const denied = requireAdmin(c);
   if (denied) return denied;
   const ws = c.get("workspace");
-  const row = await first<{ id: string }>(
-    c.env.DB,
-    "SELECT id FROM invitations WHERE id = ? AND workspace_id = ? AND accepted_at IS NULL AND revoked_at IS NULL",
-    routeParam(c, "id"),
-    ws.id,
-  );
+  const now = Date.now();
+  const db = c.env.DB;
+  const id = routeParam(c, "id");
+  const pending = "id = ? AND workspace_id = ? AND accepted_at IS NULL AND revoked_at IS NULL";
+  const row = await first<{ email: string }>(db, `SELECT email FROM invitations WHERE ${pending}`, id, ws.id);
   if (!row) return err(c, "招待が見つかりません", 404);
-  await run(c.env.DB, "UPDATE invitations SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL", Date.now(), row.id);
+  const [revoked] = await db.batch([
+    stmt(db, `UPDATE invitations SET revoked_at = ? WHERE ${pending}`, now, id, ws.id),
+    auditStatement(db, {
+      workspaceId: ws.id, actorId: c.get("user").id, action: "invitation.revoke", targetType: "invitation",
+      targetId: id, data: { email: row.email }, ip: requestIp(c), now,
+    }, true),
+  ]);
+  if (!revoked.meta.changes) return err(c, "招待が見つかりません", 404);
   return c.json({ ok: true });
 }
 
@@ -338,14 +345,21 @@ async function acceptInvitation(c: Context<AppEnv>, row: InviteRow | null) {
   }
   const domains = parseAllowedDomains(row.allowed_domains);
   if (!isEmailAllowed(user.email, domains)) return err(c, domainMessage(domains), 403);
-  const [updated] = await c.env.DB.batch([
-    c.env.DB.prepare(
+  const db = c.env.DB;
+  const role = asRole(row.role);
+  const auditId = crypto.randomUUID();
+  const [updated] = await db.batch([
+    db.prepare(
       "UPDATE invitations SET accepted_at = ?, accepted_by = ? WHERE id = ? AND accepted_at IS NULL AND revoked_at IS NULL AND expires_at > ?",
     ).bind(now, user.id, row.id, now),
-    c.env.DB.prepare(
+    auditStatement(db, {
+      id: auditId, workspaceId: row.workspace_id, actorId: user.id, action: "member.join", targetType: "user", targetId: user.id,
+      data: { role, invitationId: row.id }, ip: requestIp(c), now,
+    }, true),
+    db.prepare(
       `INSERT OR IGNORE INTO members (workspace_id, user_id, role, created_at)
-       SELECT ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM invitations WHERE id = ? AND accepted_by = ? AND accepted_at = ?)`,
-    ).bind(row.workspace_id, user.id, asRole(row.role), now, row.id, user.id, now),
+       SELECT ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM audit_logs WHERE id = ?)`,
+    ).bind(row.workspace_id, user.id, role, now, auditId),
   ]);
   if (updated.meta.changes === 0) return err(c, INVALID_INVITE, 404);
   const last = await writeChanges(c.env.DB, row.workspace_id, [{ entity: "user", entityId: user.id, op: "upsert" }]);

@@ -31,6 +31,7 @@ import { confirmDialog } from "../../components/ConfirmDialog";
 import { applyUpdate, installApp, isIOS, usePWA } from "../../app/pwa";
 import type { Me } from "../../../shared/types";
 import { AiSettings } from "./AiSettings";
+import { DeleteAccountDialog, useDeleteAccountQuery } from "./DeleteAccountDialog";
 import { GitHubSection } from "./GitHubSettings";
 import { GoogleChatSection } from "./GoogleChatSettings";
 import { Field, Section } from "./parts";
@@ -134,7 +135,23 @@ function ProfileSettings() {
       </Section>
       <DefaultWorkspaceSection />
       <AppSection />
+      {!(typeof __SEN_DEMO__ !== "undefined" && __SEN_DEMO__) && <DeleteAccountSection />}
     </>
+  );
+}
+
+function DeleteAccountSection() {
+  const [open, setOpen] = useDeleteAccountQuery();
+
+  return (
+    <Section title="アカウントの削除" description="アカウントと、あなたの設定・AI 連携・通知を削除します。元に戻せません。">
+      <div className="invite-row">
+        <Button variant="danger" onClick={() => setOpen(true)}>
+          アカウントを削除…
+        </Button>
+      </div>
+      {open && <DeleteAccountDialog onClose={() => setOpen(false)} />}
+    </Section>
   );
 }
 

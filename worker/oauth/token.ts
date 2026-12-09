@@ -1,5 +1,6 @@
 import type { Context } from "hono";
 import type { ApiTokenScope } from "../../shared/types";
+import { auditStatement, requestIp } from "../audit";
 import { randomToken } from "../auth";
 import { first, stmt } from "../db";
 import type { AppEnv } from "../env";
@@ -64,11 +65,30 @@ function success(c: Context<AppEnv>, access: string, refresh: string, scope: Api
   return c.json({ access_token: access, token_type: "Bearer", expires_in: 3600, refresh_token: refresh, scope: scope === "write" ? "read write" : "read" });
 }
 
-async function revokeIfUsed(db: D1Database, hash: string, clientId: string): Promise<void> {
-  const used = await first<{ id: string; client_id: string }>(db,
-    "SELECT g.id, g.client_id FROM oauth_refresh_used u JOIN oauth_grants g ON g.id = u.grant_id WHERE u.token_hash = ?", hash);
+type RevocationReason = "refresh_reuse" | "code_reuse" | "not_member" | "refresh_expired_grace" | "revoked";
+
+async function revokeGrant(c: Context<AppEnv>, grant: GrantRow, reason: RevocationReason, now: number): Promise<void> {
+  const db = c.env.DB;
+  const isAutomatic = reason !== "revoked";
+  await deleteGrant(db, grant.id, auditStatement(db, {
+    workspaceId: grant.workspace_id, actorId: isAutomatic ? null : grant.user_id, action: "ai_connection.delete",
+    targetType: "oauth_grant", targetId: grant.id,
+    data: { clientName: grant.client_name, reason, ...(isAutomatic ? { userId: grant.user_id } : {}) },
+    ip: requestIp(c), now,
+  }, true));
+}
+
+async function revokeIfUsed(c: Context<AppEnv>, hash: string, clientId: string, now: number): Promise<void> {
+  const used = await first<GrantRow>(c.env.DB,
+    "SELECT g.* FROM oauth_refresh_used u JOIN oauth_grants g ON g.id = u.grant_id WHERE u.token_hash = ?", hash);
   // 入れ替えで外れたトークンは、同じクライアントから提示された場合だけ接続ごと失効させる
-  if (used?.client_id === clientId) await deleteGrant(db, used.id);
+  if (used?.client_id === clientId) await revokeGrant(c, used, "refresh_reuse", now);
+}
+
+async function revokeReusedCode(c: Context<AppEnv>, codeHash: string, now: number): Promise<void> {
+  const grant = await first<GrantRow>(c.env.DB, `SELECT g.* FROM oauth_codes code
+    JOIN oauth_grants g ON g.id = code.grant_id WHERE code.code_hash = ?`, codeHash);
+  if (grant) await revokeGrant(c, grant, "code_reuse", now);
 }
 
 export async function issueToken(c: Context<AppEnv>): Promise<Response> {
@@ -87,7 +107,7 @@ export async function issueToken(c: Context<AppEnv>): Promise<Response> {
       || !PKCE_RE.test(body.code_verifier) || await pkceChallenge(body.code_verifier) !== code.code_challenge) return error(c, "invalid_grant");
     // コードと verifier を持つ同じクライアントからの再送だけを、漏えいとみなして失効させる
     if (code.used_at !== null) {
-      if (code.grant_id) await deleteGrant(db, code.grant_id);
+      if (code.grant_id) await revokeReusedCode(c, code.code_hash, now);
       return error(c, "invalid_grant");
     }
     if (body.resource !== undefined && !isAllowedResource(body.resource, publicOrigin(c))) return error(c, "invalid_target");
@@ -98,12 +118,15 @@ export async function issueToken(c: Context<AppEnv>): Promise<Response> {
       stmt(db, "UPDATE oauth_codes SET used_at = ?, grant_id = ? WHERE code_hash = ? AND used_at IS NULL", now, id, code.code_hash),
       stmt(db, `INSERT INTO oauth_grants (id, client_id, workspace_id, user_id, scope, client_name, refresh_hash, prev_refresh_hash, refresh_expires_at, created_at, last_used_at)
         SELECT ?, client_id, workspace_id, user_id, scope, ?, ?, NULL, ?, ?, NULL FROM oauth_codes WHERE code_hash = ? AND grant_id = ?`, id, client.name, await hashToken(refresh), now + REFRESH_LIFETIME, now, code.code_hash, id),
+      auditStatement(db, {
+        workspaceId: code.workspace_id, actorId: code.user_id, action: "ai_connection.create",
+        targetType: "oauth_grant", targetId: id, data: { clientName: client.name }, ip: requestIp(c), now,
+      }, true),
       stmt(db, "INSERT INTO oauth_access_tokens (token_hash, grant_id, expires_at) SELECT ?, id, ? FROM oauth_grants WHERE id = ?", await hashToken(access), now + 3_600_000, id),
     ]);
     if (!results[0].meta.changes) {
       // 同時の交換で後から来た再利用も、順に来たときと同じく接続を失効させる
-      const used = await first<{ grant_id: string | null }>(db, "SELECT grant_id FROM oauth_codes WHERE code_hash = ?", code.code_hash);
-      if (used?.grant_id) await deleteGrant(db, used.grant_id);
+      await revokeReusedCode(c, code.code_hash, now);
       return error(c, "invalid_grant");
     }
     return success(c, access, refresh, code.scope);
@@ -113,12 +136,12 @@ export async function issueToken(c: Context<AppEnv>): Promise<Response> {
     const hash = await hashToken(body.refresh_token);
     const grant = await first<GrantRow>(db, "SELECT * FROM oauth_grants WHERE refresh_hash = ? OR prev_refresh_hash = ?", hash, hash);
     if (!grant) {
-      await revokeIfUsed(db, hash, client.client_id);
+      await revokeIfUsed(c, hash, client.client_id, now);
       return error(c, "invalid_grant");
     }
     if (grant.client_id !== client.client_id || grant.refresh_expires_at <= now) return error(c, "invalid_grant");
     if (!await isGrantMember(db, grant.workspace_id, grant.user_id)) {
-      await deleteGrant(db, grant.id);
+      await revokeGrant(c, grant, "not_member", now);
       return error(c, "invalid_grant");
     }
     const testGrace = Number(c.env.OAUTH_REFRESH_GRACE_MS_FOR_TESTS);
@@ -127,7 +150,7 @@ export async function issueToken(c: Context<AppEnv>): Promise<Response> {
     const current = grant.refresh_hash === hash;
     // 猶予を過ぎた入れ替え済みトークンの再利用は、接続ごと失効させる
     if (!current && (grant.rotated_at == null || now - grant.rotated_at > grace)) {
-      await deleteGrant(db, grant.id);
+      await revokeGrant(c, grant, "refresh_expired_grace", now);
       return error(c, "invalid_grant");
     }
     if (body.resource !== undefined && !isAllowedResource(body.resource, publicOrigin(c))) return error(c, "invalid_target");
@@ -144,7 +167,7 @@ export async function issueToken(c: Context<AppEnv>): Promise<Response> {
     ]);
     if (!results[0].meta.changes) {
       // 同時の更新で後から来た入れ替え済みトークンも、漏えいとみなして失効させる
-      await revokeIfUsed(db, hash, client.client_id);
+      await revokeIfUsed(c, hash, client.client_id, now);
       return error(c, "invalid_grant");
     }
     return success(c, access, refresh, grant.scope);
@@ -157,11 +180,12 @@ export async function revokeToken(c: Context<AppEnv>): Promise<Response> {
   c.header("Pragma", "no-cache");
   const body = await readParams(c);
   if (!body) return error(c, "invalid_request");
-  const client = await authenticateClient(c, body, Date.now());
+  const now = Date.now();
+  const client = await authenticateClient(c, body, now);
   if (client instanceof Response) return client;
   if (!body.token) return error(c, "invalid_request");
   const hash = await hashToken(body.token);
-  const grant = await first<{ id: string }>(c.env.DB, `SELECT g.id FROM oauth_grants g WHERE g.client_id = ? AND (g.refresh_hash = ? OR g.prev_refresh_hash = ? OR EXISTS (SELECT 1 FROM oauth_access_tokens a WHERE a.grant_id = g.id AND a.token_hash = ?))`, client.client_id, hash, hash, hash);
-  if (grant) await deleteGrant(c.env.DB, grant.id);
+  const grant = await first<GrantRow>(c.env.DB, `SELECT g.* FROM oauth_grants g WHERE g.client_id = ? AND (g.refresh_hash = ? OR g.prev_refresh_hash = ? OR EXISTS (SELECT 1 FROM oauth_access_tokens a WHERE a.grant_id = g.id AND a.token_hash = ?))`, client.client_id, hash, hash, hash);
+  if (grant) await revokeGrant(c, grant, "revoked", now);
   return c.json({});
 }

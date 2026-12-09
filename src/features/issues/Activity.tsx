@@ -12,6 +12,7 @@ import { sanitizeHtml } from "../../lib/sanitize";
 import { Avatar, Button, Menu, ViaBadge } from "../../components/ui";
 import { StateIcon } from "../../components/pickers";
 import { Editor } from "../../components/Editor";
+import { useCommentDraft } from "./CommentComposer";
 import { useWsPath } from "../../app/hooks";
 import { LabelDot, PriorityIcon } from "../../components/icons";
 
@@ -257,6 +258,7 @@ export function CommentCard({ c }: { c: Comment }) {
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState(c.body);
   const [uploading, setUploading] = useState(false);
+  useCommentDraft(`edit:${c.id}`, editing && draft !== c.body && !isMarkdownBlank(draft));
   const mine = c.userId === meId;
   return (
     <div className="comment" data-testid="comment">

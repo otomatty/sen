@@ -11,6 +11,7 @@
     "test:e2e": "playwright test",
     "tutorials": "tsx tutorials/run.ts",
     "tutorials:check": "tsx tutorials/check.ts",
+    "audit-log": "tsx scripts/audit-log.ts",
     "assistant:check": "tsx scripts/assistant-check.ts",
     "assistant:knowledge": "tsx scripts/assistant-check.ts --write",
     "cf:setup": "node scripts/cf-setup.mjs",

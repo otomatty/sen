@@ -1,6 +1,8 @@
 import { DurableObject } from "cloudflare:workers";
 import { addDays, todayYmd } from "../shared/dates";
 import { createApp } from "./app";
+import { AUDIT_RETENTION_MS } from "./audit";
+import { CLEANUP_CRON, runDueCleanupJobs } from "./cleanup-jobs";
 import { all, ensureMigrated, run } from "./db";
 import type { Env } from "./env";
 import { handleWellKnown } from "./oauth/metadata";
@@ -20,9 +22,11 @@ export default {
     return env.ASSETS ? env.ASSETS.fetch(request) : new Response("Not found", { status: 404 });
   },
 
-  /** 毎日の掃除：30日より古い同期ログ、期限切れの OAuth データと古いクライアント、期限切れから30日経った API トークン、期限切れのセッション・ログイン途中のデータ、古い招待と、7 日より前の AI アシスタントの利用回数を削除する */
-  async scheduled(_event, env) {
+  /** 毎日の掃除：古い同期ログ・OAuth データ・API トークン・セッション・招待・AI 利用回数に加え、1 年より古い監査ログと保存期限を過ぎた削除済みユーザーの台帳を削除する */
+  async scheduled(event, env) {
     await ensureMigrated(env.DB);
+    await runDueCleanupJobs(env).catch((e) => console.error("cleanup jobs could not run", e));
+    if (event.cron === CLEANUP_CRON) return;
     const cutoff = Date.now() - 30 * 86_400_000;
     const rows = await all<{ workspace_id: string; m: number }>(
       env.DB,
@@ -55,6 +59,13 @@ export default {
     );
     // 7日より前の利用回数（日本時間の日付。YYYY-MM-DD なので文字列の比較で足りる）
     await run(env.DB, "DELETE FROM assistant_usage WHERE day < ?", addDays(todayYmd(), -7));
+    try {
+      const auditNow = Date.now();
+      await run(env.DB, "DELETE FROM audit_logs WHERE created_at < ?", auditNow - AUDIT_RETENTION_MS);
+      await run(env.DB, "DELETE FROM deleted_users WHERE purge_after <= ?", auditNow);
+    } catch (e) {
+      console.error("audit cleanup failed", e instanceof Error ? e.name : "error");
+    }
     try {
       await cleanupOAuth(env.DB, Date.now());
     } catch (e) {

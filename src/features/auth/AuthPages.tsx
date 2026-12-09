@@ -4,9 +4,10 @@ import { AlertTriangle, Check, Link2Off } from "lucide-react";
 import { api } from "../../lib/api";
 import { Avatar, Button, Spinner } from "../../components/ui";
 import { GoogleIcon, Logo } from "../../components/icons";
-import { acceptPendingInvitation, devSignIn, lastWorkspaceKey, loadSession, logout, logoutCurrentAccount, pickWorkspaceKey, prepareAddAccount, signInWithGoogle, switchAccount, useSession } from "../../app/session";
+import { acceptPendingInvitation, devSignIn, lastWorkspaceKey, loadSession, logout, logoutCurrentAccount, pickWorkspaceKey, prepareAddAccount, signInWithGoogle, switchAccount, takeAccountDeletionNotice, useSession } from "../../app/session";
 import { formatDateTime } from "../../lib/utils";
 import type { InvitePreview, PendingInvitation, Role } from "../../../shared/types";
+import { DeleteAccountDialog, useDeleteAccountQuery } from "../settings/DeleteAccountDialog";
 
 const isDemo = typeof __SEN_DEMO__ !== "undefined" && __SEN_DEMO__;
 const DAY_MS = 86_400_000;
@@ -206,6 +207,11 @@ export function LoginPage() {
   const next = safePath(params.get("next"));
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [deletionNotice, setDeletionNotice] = useState<string | null>(null);
+  useEffect(() => {
+    const notice = takeAccountDeletionNotice();
+    if (notice) setDeletionNotice(notice);
+  }, []);
 
   // ブラウザ内デモには Google が戻ってくる先のサーバーが無いので、デモ用のアカウントでログインする
   const demoSignIn = async () => {
@@ -242,6 +248,7 @@ export function LoginPage() {
           errorCallbackURL={next ? `/login?next=${encodeURIComponent(next)}` : "/login"}
           error={authErrorMessage(params.get("error"))}
         />
+        {deletionNotice && <div role="status">{deletionNotice}</div>}
       </div>
     </AuthLayout>
   );
@@ -384,6 +391,8 @@ export function NewWorkspacePage() {
   const invitations = session.invitations ?? [];
   // 初めてログインした人（まだどのワークスペースにも入っていない）
   const firstTime = session.workspaces.length === 0;
+  const canOpenDeletion = firstTime && !isDemo;
+  const [deleteOpen, setDeleteOpen] = useDeleteAccountQuery(canOpenDeletion);
   const [name, setName] = useState(firstTime && session.user ? `${session.user.name}のワークスペース` : "");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -427,6 +436,14 @@ export function NewWorkspacePage() {
       setAcceptingId(null);
     }
   };
+  const deleteAccountLink = canOpenDeletion && (
+    <>
+      {" ・ "}
+      <button type="button" data-testid="new-workspace-delete-account" onClick={() => setDeleteOpen(true)}>
+        アカウントを削除
+      </button>
+    </>
+  );
   return (
     <AuthLayout
       title={hasInvitations ? "招待が届いています" : firstTime ? "ワークスペースを作成" : "新しいワークスペース"}
@@ -504,6 +521,7 @@ export function NewWorkspacePage() {
             >
               別のアカウントでログイン
             </a>
+            {deleteAccountLink}
           </p>
         ) : (
           <>
@@ -519,6 +537,7 @@ export function NewWorkspacePage() {
               >
                 このアカウントからログアウト
               </a>
+              {deleteAccountLink}
             </p>
             {others.map((a) => (
               <p key={a.id} className="auth-switch">
@@ -544,6 +563,7 @@ export function NewWorkspacePage() {
           </p>
         )
       )}
+      {canOpenDeletion && deleteOpen && <DeleteAccountDialog onClose={() => setDeleteOpen(false)} />}
     </AuthLayout>
   );
 }
