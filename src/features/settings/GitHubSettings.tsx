@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import type { GitHubRepo, GitHubStatus, WorkflowState } from "../../../shared/types";
+import type { GitHubConnection, GitHubConnectionRequest, GitHubRepo, GitHubStatus, WorkflowState } from "../../../shared/types";
 import { useIsAdmin } from "../../app/hooks";
 import { ApiError, api } from "../../lib/api";
 import { Button } from "../../components/ui";
@@ -7,7 +7,9 @@ import { confirmDialog } from "../../components/ConfirmDialog";
 import { useData } from "../../store/data";
 import { engine } from "../../store/engine";
 import { useTeams } from "../../store/selectors";
+import { daysUntil, connectionKind, useGitHubConnection } from "../../store/githubConnection";
 import { toast } from "../../store/ui";
+import { copyText } from "../../lib/utils";
 import { Field, Section } from "./parts";
 
 /** 設定 → ワークスペースの「GitHub 連携」。対象のワークスペースだけで出す */
@@ -19,6 +21,14 @@ export function GitHubSection() {
   const repos = useData((s) => s.githubRepos);
   const states = useData((s) => s.states);
   const [status, setStatus] = useState<GitHubStatus | null>(null);
+  const connection = useGitHubConnection((s) => s.connection);
+  const loadConnection = useGitHubConnection((s) => s.load);
+
+  // 管理者だけが接続の状態を取る
+  useEffect(() => {
+    if (isDemo || !wsKey || !admin) return;
+    void loadConnection(wsKey);
+  }, [isDemo, wsKey, admin, loadConnection]);
 
   useEffect(() => {
     if (isDemo || !wsKey) return;
@@ -36,9 +46,11 @@ export function GitHubSection() {
     };
   }, [isDemo, wsKey]);
 
-  if (isDemo || !wsKey || !status?.enabled) return null;
+  if (isDemo || !wsKey || !status) return null;
+  if (!admin && !status.enabled) return null;
 
   const refresh = async () => {
+    if (admin) await loadConnection(wsKey);
     await engine.pull();
     try {
       const next = await api<GitHubStatus>(`/api/github/status?ws=${encodeURIComponent(wsKey)}`);
@@ -54,17 +66,20 @@ export function GitHubSection() {
       testId="github-section"
       description="チーム 1 つと GitHub のリポジトリ 1 つを対応させます。トークンの値はここには出ません。"
     >
-      <Field label="トークン">
-        <div>
-          <div data-testid="github-login">{status.login ? `トークンのユーザー：${status.login}` : "トークンのユーザーを取得できませんでした"}</div>
-          {status.error && (
-            <div className="text-danger" data-testid="github-error">
-              {status.error}
-            </div>
-          )}
-        </div>
-      </Field>
-      {teams.map((team) => {
+      {admin && <ConnectionField wsKey={wsKey} connection={connection} onChanged={refresh} />}
+      {status.enabled && !(admin && connection?.source === "table") && (
+        <Field label="トークン">
+          <div>
+            <div data-testid="github-login">{status.login ? `トークンのユーザー：${status.login}` : "トークンのユーザーを取得できませんでした"}</div>
+            {status.error && (
+              <div className="text-danger" data-testid="github-error">
+                {status.error}
+              </div>
+            )}
+          </div>
+        </Field>
+      )}
+      {status.enabled && teams.map((team) => {
         const repo = repos[team.id];
         const teamStates = Object.values(states)
           .filter((state) => state.teamId === team.id)
@@ -76,7 +91,15 @@ export function GitHubSection() {
               <span className="muted small">{team.key}</span>
             </div>
             {repo ? (
-              <LinkedRepo repo={repo} teamKey={team.key} states={teamStates} admin={admin} webhookUrl={status.webhookUrl} onChanged={refresh} />
+              <LinkedRepo
+                repo={repo}
+                teamKey={team.key}
+                states={teamStates}
+                admin={admin}
+                webhookUrl={connection?.webhookUrl || status.webhookUrl}
+                webhookSecret={connection?.source === "table" ? (connection.webhookSecret ?? null) : null}
+                onChanged={refresh}
+              />
             ) : admin ? (
               <LinkForm wsKey={wsKey} teamId={team.id} teamKey={team.key} onLinked={refresh} />
             ) : (
@@ -133,6 +156,7 @@ function LinkedRepo({
   states,
   admin,
   webhookUrl,
+  webhookSecret,
   onChanged,
 }: {
   repo: GitHubRepo;
@@ -140,6 +164,8 @@ function LinkedRepo({
   states: WorkflowState[];
   admin: boolean;
   webhookUrl: string;
+  /** 表に登録した接続の secret。環境変数で動いているときは null */
+  webhookSecret: string | null;
   onChanged: () => Promise<void>;
 }) {
   const wsKey = useData((s) => s.workspace?.urlKey ?? "");
@@ -213,12 +239,29 @@ function LinkedRepo({
           <span>自動で作成済み</span>
         ) : (
           <div data-testid={`github-webhook-manual-${teamKey}`}>
+            <p>sen-bot にこのリポジトリの Admin 権限が無いため、自動で作れませんでした。</p>
             <p>手で設定してください。</p>
             <p>
               URL: <code className="github-url" data-testid={`github-webhook-url-${teamKey}`}>{webhookUrl}</code>
             </p>
             <p>選ぶイベント: Issues、Issue comments、Pull requests。Content type は application/json です。</p>
-            <p>secret には、環境変数 GITHUB_WEBHOOK_SECRET の値を入れてください。</p>
+            {webhookSecret ? (
+              <div className="github-secret">
+                <span>secret:</span>
+                <code className="github-url" data-testid={`github-webhook-secret-${teamKey}`}>{webhookSecret}</code>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  data-testid={`github-webhook-secret-copy-${teamKey}`}
+                  onClick={() => void copyText(webhookSecret).then(() => toast("secret をコピーしました"))}
+                >
+                  コピー
+                </Button>
+              </div>
+            ) : (
+              <p>secret には、環境変数 GITHUB_WEBHOOK_SECRET の値を入れてください。</p>
+            )}
           </div>
         )}
       </div>
@@ -265,5 +308,231 @@ function PrSelect({
         ))}
       </select>
     </label>
+  );
+}
+
+/** サーバーが 401 のときに入れる定型の文。これだけなら、上の文と重なるので出さない */
+const GENERIC_INVALID_MESSAGE = "GitHub のトークンが無効です";
+
+const GUIDE_URL = "https://github.com/otomatty/sen/blob/main/docs/guide/14-github.md#sen-bot-のトークンで接続する";
+
+function pad(n: number) {
+  return String(n).padStart(2, "0");
+}
+
+function formatDate(ms: number): string {
+  const d = new Date(ms);
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+}
+
+/** 期限の日付（その日の 0 時）をミリ秒にする。ローカルの時刻 */
+function dateToMs(value: string): number | null {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value);
+  if (!m) return null;
+  return new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3])).getTime();
+}
+
+function ConnectionField({
+  wsKey,
+  connection,
+  onChanged,
+}: {
+  wsKey: string;
+  connection: GitHubConnection | null;
+  onChanged: () => Promise<void>;
+}) {
+  const setConnection = useGitHubConnection((s) => s.set);
+  const [editing, setEditing] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [token, setToken] = useState("");
+  const [owner, setOwner] = useState("");
+  const [date, setDate] = useState("");
+  const [noExpiry, setNoExpiry] = useState(true);
+
+  if (!connection) {
+    return (
+      <Field label="接続">
+        <div className="github-connection" data-testid="github-connection">
+          <span className="muted">読み込んでいます…</span>
+        </div>
+      </Field>
+    );
+  }
+
+  const kind = connectionKind(connection);
+  const days = daysUntil(connection.expiresAt);
+  const replacing = connection.source === "table";
+
+  const open = () => {
+    setToken("");
+    setOwner(replacing ? (connection.owner ?? "") : "");
+    setNoExpiry(!replacing || connection.expiresAt == null);
+    setDate(replacing && connection.expiresAt != null ? formatDate(connection.expiresAt) : "");
+    setEditing(true);
+  };
+  const close = () => {
+    setToken("");
+    setEditing(false);
+  };
+
+  const expiresAt = noExpiry ? null : dateToMs(date);
+  const canSave = !busy && token.trim() !== "" && owner.trim() !== "" && (noExpiry || expiresAt !== null);
+
+  const save = async () => {
+    if (!canSave) return;
+    setBusy(true);
+    const body: GitHubConnectionRequest = { token: token.trim(), owner: owner.trim(), expiresAt };
+    try {
+      const next = await api<GitHubConnection>(`/api/github/connection?ws=${encodeURIComponent(wsKey)}`, { method: "PUT", body });
+      setConnection(wsKey, next);
+      close();
+      toast(replacing ? "差し替えました。古いトークンは、GitHub の設定から取り消してください。" : "接続しました");
+      await onChanged();
+    } catch (e) {
+      toast(e instanceof ApiError ? e.message : "接続できませんでした", { kind: "error" });
+    } finally {
+      setToken("");
+      setBusy(false);
+    }
+  };
+
+  const disconnect = async () => {
+    if (busy) return;
+    const ok = await confirmDialog({
+      title: "GitHub との接続を外しますか？",
+      message: "同期が止まります。リポジトリと課題の紐づけは残ります。GitHub 側のトークンは、GitHub の設定から取り消してください。",
+      confirmLabel: "接続を外す",
+      danger: true,
+    });
+    if (!ok) return;
+    setBusy(true);
+    try {
+      await api(`/api/github/connection?ws=${encodeURIComponent(wsKey)}`, { method: "DELETE" });
+      close();
+      await onChanged();
+      toast("接続を外しました");
+    } catch (e) {
+      toast(e instanceof ApiError ? e.message : "接続を外せませんでした", { kind: "error" });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Field label="接続">
+      <div className="github-connection" data-testid="github-connection" data-state={kind}>
+        <div data-testid={`github-connection-${kind}`}>
+          {kind === "none" && (
+            <div>
+              <div>GitHub に接続していません</div>
+              <a href={GUIDE_URL} target="_blank" rel="noopener noreferrer" data-testid="github-connection-guide">
+                準備の手順
+              </a>
+            </div>
+          )}
+          {kind === "env" && <div>環境変数のトークンで接続しています</div>}
+          {(kind === "active" || kind === "expiring") && (
+            <div>
+              <div data-testid="github-connection-summary">
+                {connection.login} · {connection.owner} · …{connection.tokenLast4} ·{" "}
+                {connection.expiresAt != null ? `${formatDate(connection.expiresAt)} まで` : "期限なし"}
+              </div>
+              {kind === "expiring" && (
+                <div className="text-warn" data-testid="github-connection-expiry-warning">
+                  あと {days} 日で切れます
+                </div>
+              )}
+            </div>
+          )}
+          {kind === "invalid" && (
+            <div className="text-danger" data-testid="github-connection-error">
+              <div>トークンが使えません。同期を止めています</div>
+              {connection.status === "expired" ? (
+                <div>期限が切れました</div>
+              ) : (
+                connection.lastError && connection.lastError !== GENERIC_INVALID_MESSAGE && <div>{connection.lastError}</div>
+              )}
+            </div>
+          )}
+        </div>
+        {!editing && (
+          <div className="github-row">
+            {(kind === "none" || kind === "env") && (
+              <Button type="button" data-testid="github-connection-register" disabled={busy} onClick={open}>
+                トークンを登録
+              </Button>
+            )}
+            {(kind === "active" || kind === "expiring" || kind === "invalid") && (
+              <>
+                <Button type="button" data-testid="github-connection-replace" disabled={busy} onClick={open}>
+                  差し替え
+                </Button>
+                <Button type="button" variant="ghost" data-testid="github-connection-disconnect" disabled={busy} onClick={() => void disconnect()}>
+                  接続を外す
+                </Button>
+              </>
+            )}
+          </div>
+        )}
+        {editing && (
+          <form
+            className="github-connection-form"
+            data-testid="github-connection-form"
+            onSubmit={(e) => {
+              e.preventDefault();
+              void save();
+            }}
+          >
+            <label>
+              <span className="muted small">トークン</span>
+              <input
+                className="input"
+                type="password"
+                autoComplete="off"
+                value={token}
+                placeholder="github_pat_…"
+                data-testid="github-connection-token"
+                onChange={(e) => setToken(e.target.value)}
+              />
+            </label>
+            <label>
+              <span className="muted small">Organization</span>
+              <input
+                className="input"
+                value={owner}
+                placeholder="acme-org"
+                autoComplete="off"
+                data-testid="github-connection-owner"
+                onChange={(e) => setOwner(e.target.value)}
+              />
+            </label>
+            <label>
+              <span className="muted small">期限</span>
+              <input
+                className="input"
+                type="date"
+                value={date}
+                disabled={noExpiry}
+                data-testid="github-connection-expires"
+                onChange={(e) => setDate(e.target.value)}
+              />
+            </label>
+            <label className="github-check">
+              <input type="checkbox" checked={noExpiry} data-testid="github-connection-no-expiry" onChange={(e) => setNoExpiry(e.target.checked)} />
+              <span>期限なし</span>
+            </label>
+            {replacing && <p className="muted small">差し替えたあと、古いトークンは GitHub の設定から取り消してください。</p>}
+            <div className="github-row">
+              <Button type="submit" variant="primary" data-testid="github-connection-save" disabled={!canSave}>
+                {busy ? "確かめています…" : "保存"}
+              </Button>
+              <Button type="button" variant="ghost" data-testid="github-connection-cancel" disabled={busy} onClick={close}>
+                キャンセル
+              </Button>
+            </div>
+          </form>
+        )}
+      </div>
+    </Field>
   );
 }

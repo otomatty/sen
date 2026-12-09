@@ -17,6 +17,7 @@ import { ShortcutsHelp } from "../features/help/ShortcutsHelp";
 import { VideoModal } from "../features/help/VideoModal";
 import { WelcomeModal } from "../features/help/WelcomeModal";
 import { Sidebar } from "./Sidebar";
+import { GitHubConnectionBanner, useGitHubBannerKind, useLoadGitHubConnection } from "./GitHubConnectionBanner";
 import { AssistantPanel } from "../features/assistant/AssistantPanel";
 import { loadAssistantStatus, refreshAssistantStatus } from "../store/assistant";
 import { preloadEditor } from "../components/Editor";
@@ -156,6 +157,9 @@ export function AppShell() {
   const location = useLocation();
   const meSettings = useData((s) => (s.meId ? (s.users[s.meId] as { settings?: { welcomeDismissed?: boolean } })?.settings : undefined));
 
+  useLoadGitHubConnection(ws, status === "ready");
+  const githubBanner = useGitHubBannerKind();
+
   useEffect(() => {
     if (!ws) return;
     setLastWorkspaceKey(ws);
@@ -260,7 +264,8 @@ export function AppShell() {
     <div className={cx("app", sidebarOpen && "sidebar-open")} data-testid="app">
       <Sidebar />
       <div className="sidebar-scrim" onClick={() => useUI.setState({ sidebarOpen: false })} />
-      <main className="main">
+      <main className={cx("main", githubBanner && "main-with-banner")}>
+        {ws && <GitHubConnectionBanner ws={ws} />}
         <ErrorBoundary key={location.pathname}>
           <Outlet />
         </ErrorBoundary>
