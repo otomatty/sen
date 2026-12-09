@@ -1,6 +1,7 @@
 // ワークスペースごとの GitHub の接続（sen-bot の fine-grained PAT）。管理者が設定画面から登録・差し替え・解除する。
 // トークンと Webhook の secret は暗号化して置く。応答・ログ・監査ログ・エラーメッセージには出さない
 // （Webhook の secret だけは、hook を手で登録してもらうために、管理者への GET の応答に含める）。
+// 解除しても行は消さず、status を disconnected にしてトークンの列を空にする（環境変数のトークンに戻さないため。webhook の secret は残す）。
 // 変更と監査記録は同じ batch で確定する。
 
 import type { GitHubConnection, Role } from "../../shared/types";
@@ -68,16 +69,16 @@ export async function saveGitHubConnection(
   const last4 = token.slice(-4);
   const db = env.DB;
   await db.batch([
-    // 初めてなら connect、行があれば token_replace。どちらも、upsert の直前の状態で決める
+    // 行が無い、または解除済み（disconnected）なら connect、それ以外は token_replace。どちらも、upsert の直前の状態で決める
     auditStatement(db, {
       workspaceId: ws.id, actorId: userId, action: "github.connect", ip, now,
       data: { login, owner, tokenLast4: last4, expiresAt },
-    }, ["NOT EXISTS (SELECT 1 FROM github_credentials WHERE workspace_id = ?)", ws.id]),
+    }, ["NOT EXISTS (SELECT 1 FROM github_credentials WHERE workspace_id = ? AND status != 'disconnected')", ws.id]),
     stmt(db,
       `INSERT INTO audit_logs (id, workspace_id, actor_id, via, action, target_type, target_id, data, ip_address, created_at)
        SELECT ?, workspace_id, ?, NULL, 'github.token_replace', NULL, NULL,
          json_object('tokenLast4', json_object('from', token_last4, 'to', ?), 'login', ?, 'owner', ?, 'expiresAt', ?), ?, ?
-       FROM github_credentials WHERE workspace_id = ?`,
+       FROM github_credentials WHERE workspace_id = ? AND status != 'disconnected'`,
       crypto.randomUUID(), userId, last4, login, owner, expiresAt, ip ?? null, now, ws.id,
     ),
     stmt(db,
@@ -103,18 +104,27 @@ export async function removeGitHubConnection(
   env: Env, ws: WorkspaceRow, userId: string, role: Role, ip?: string | null,
 ): Promise<void> {
   assertAdmin(role);
-  const row = await first<{ workspace_id: string }>(env.DB, "SELECT workspace_id FROM github_credentials WHERE workspace_id = ?", ws.id);
+  const row = await first<{ workspace_id: string }>(
+    env.DB, "SELECT workspace_id FROM github_credentials WHERE workspace_id = ? AND status != 'disconnected'", ws.id,
+  );
   if (!row) fail("GitHub の接続が登録されていません", 404);
   const db = env.DB;
-  // github_repos と紐づけは残す。同期だけが止まる。GitHub 側の Webhook は消さない（受け口は署名が合わず 401 にする）
+  const now = Date.now();
+  // 行は消さず disconnected にする（消すと環境変数のトークンに戻ってしまう）。トークンの列は空にし、webhook の secret は残す。
+  // github_repos と紐づけも残す。同期だけが止まる。GitHub 側の Webhook は消さない（受け口は署名が合わず 401 にする）
   await db.batch([
     stmt(db,
       `INSERT INTO audit_logs (id, workspace_id, actor_id, via, action, target_type, target_id, data, ip_address, created_at)
        SELECT ?, workspace_id, ?, NULL, 'github.disconnect', NULL, NULL, json_object('login', github_login, 'owner', owner), ?, ?
-       FROM github_credentials WHERE workspace_id = ?`,
-      crypto.randomUUID(), userId, ip ?? null, Date.now(), ws.id,
+       FROM github_credentials WHERE workspace_id = ? AND status != 'disconnected'`,
+      crypto.randomUUID(), userId, ip ?? null, now, ws.id,
     ),
-    stmt(db, "DELETE FROM github_credentials WHERE workspace_id = ?", ws.id),
+    stmt(db,
+      `UPDATE github_credentials SET status = 'disconnected', token_ciphertext = '', token_iv = '', token_last4 = '',
+         last_error = NULL, updated_at = ?
+       WHERE workspace_id = ? AND status != 'disconnected'`,
+      now, ws.id,
+    ),
   ]);
 }
 
@@ -165,7 +175,7 @@ async function wakeGitHub(env: Env, workspaceId: string): Promise<void> {
 
 async function buildConnection(env: Env, ws: WorkspaceRow, origin: string): Promise<GitHubConnection> {
   const row = await first<GitHubCredentialRow>(env.DB, "SELECT * FROM github_credentials WHERE workspace_id = ?", ws.id);
-  if (row) {
+  if (row && row.status !== "disconnected") {
     const status: GitHubCredentialStatus = row.status === "invalid" || row.status === "expired" ? row.status : "active";
     const connection: GitHubConnection = {
       source: "table",
@@ -185,6 +195,7 @@ async function buildConnection(env: Env, ws: WorkspaceRow, origin: string): Prom
     }
     return connection;
   }
+  // 解除済みの行があるときは、環境変数にも戻らない（loadGitHubConfig が null を返す）
   const cfg = await loadGitHubConfig(env, ws);
   if (cfg) {
     return {

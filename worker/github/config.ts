@@ -48,6 +48,7 @@ export interface GitHubCredentialRow {
   github_login: string;
   owner: string;
   expires_at: number | null;
+  /** active / invalid / expired のほか、接続を外した行は disconnected（GitHubCredentialStatus には入れない） */
   status: string;
   last_error: string | null;
   last_checked_at: number | null;
@@ -61,6 +62,7 @@ export interface GitHubCredentialRow {
 /**
  * このワークスペースの設定。
  * 1. github_credentials に行があれば、それを使う（status が active でなくても返す。呼び出し側が status を見て止める）。
+ *    ただし status が disconnected（管理者が接続を外した）なら null。環境変数にも戻らない。
  * 2. 行が無く、環境変数が揃い、GITHUB_WORKSPACE がこのワークスペースなら、環境変数の設定。
  * 3. どちらでもなければ、REALTIME が無いときも含めて null（何もしない）。
  * 毎回読む。トークンを長く覚えておかない。
@@ -70,7 +72,7 @@ export async function loadGitHubConfig(env: Env, ws: { id: string; url_key: stri
   if (env.DB) {
     const { first } = await import("../db");
     const row = await first<GitHubCredentialRow>(env.DB, "SELECT * FROM github_credentials WHERE workspace_id = ?", ws.id);
-    if (row) return fromRow(env, ws, row);
+    if (row) return row.status === "disconnected" ? null : fromRow(env, ws, row);
   }
   if (!githubWebhookReady(env) || env.GITHUB_WORKSPACE!.trim() !== ws.url_key) return null;
   return {

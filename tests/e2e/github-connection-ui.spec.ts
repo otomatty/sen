@@ -28,7 +28,7 @@ test.describe.serial("GitHub 連携の接続の画面", () => {
   test.beforeAll(async ({ browser }) => {
     resetGitHubMock();
     for (const token of [T1, T2, T3]) githubMock.validTokens.add(token);
-    addGitHubRepo("acme/ui-widgets");
+    addGitHubRepo("acme/ui-widgets", { id: 5101 });
     server = await startGitHubMock();
     const context = await browser.newContext();
     contexts.push(context);
@@ -205,7 +205,26 @@ test.describe.serial("GitHub 連携の接続の画面", () => {
     await expect(admin.getByTestId("github-connection-none")).toBeVisible();
     expect(await connection()).toMatchObject({ source: null, status: null });
     await expect(admin.getByTestId("github-login")).toHaveCount(0);
+    expect((await bootstrap(admin)).githubRepos).toHaveLength(1);
+  });
+
+  test("接続を外したあとも、連携済みのリポジトリと「連携を外す」が見え、新しい連携のフォームは出ない。外せる", async () => {
+    const key = (await bootstrap(admin)).teams[0].key;
+    await admin.reload();
+    await expect(admin.getByTestId("github-connection-none")).toBeVisible();
+    await expect(admin.getByTestId(`github-repo-name-${key}`)).toHaveText("acme/ui-widgets");
+    await expect(admin.getByTestId(`github-unlink-${key}`)).toBeVisible();
+    // 接続が無いので、webhook の案内・自動の移動の保存・新しい連携のフォームは出さない
+    await expect(admin.getByTestId(`github-webhook-${key}`)).toHaveCount(0);
+    await expect(admin.getByTestId(`github-pr-save-${key}`)).toHaveCount(0);
+    await expect(admin.getByTestId(`github-repo-${key}`)).toHaveCount(0);
+    await admin.getByTestId(`github-unlink-${key}`).click();
+    await admin.getByTestId("confirm-ok").click();
+    await expect(admin.getByTestId(`github-repo-name-${key}`)).toHaveCount(0);
     expect((await bootstrap(admin)).githubRepos).toHaveLength(0);
+    // 連携が無く、接続も無いときは、フォームの代わりに案内を出す
+    await expect(admin.getByTestId(`github-repo-${key}`)).toHaveCount(0);
+    await expect(admin.getByTestId("github-connect-first")).toBeVisible();
   });
 
   async function connection(): Promise<GitHubConnection> {

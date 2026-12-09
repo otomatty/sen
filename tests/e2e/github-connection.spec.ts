@@ -9,11 +9,11 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { expect, test, type Browser, type BrowserContext, type Page } from "@playwright/test";
 import type { AuditAction } from "../../shared/audit";
-import type { BootstrapPayload, GitHubConnection, GitHubStatus } from "../../shared/types";
+import type { AccountDeletionPreview, BootstrapPayload, GitHubConnection, GitHubStatus } from "../../shared/types";
 import { GitHubKeyError, decryptSecret, encryptSecret } from "../../worker/github/credentials";
 import { githubSignature } from "../../worker/github/signature";
 import { devSignIn, inviteToken, uniqueEmail } from "./helpers";
-import { addGitHubRepo, githubMock, resetGitHubMock, startGitHubMock } from "./github-mock";
+import { GITHUB_TOKEN, addGitHubRepo, githubMock, resetGitHubMock, startGitHubMock } from "./github-mock";
 
 const CLIENT = { "x-sen-client": "1" };
 const ENV_SECRET = "e2e-github-webhook-secret";
@@ -73,8 +73,8 @@ test.describe.serial("ワークスペースごとの GitHub の接続", () => {
     resetGitHubMock();
     for (const token of ALL_TOKENS) githubMock.validTokens.add(token);
     githubMock.owners.set("octo-user", "user");
-    addGitHubRepo("acme/conn-widgets");
-    addGitHubRepo("acme/conn-other");
+    addGitHubRepo("acme/conn-widgets", { id: 5201 });
+    addGitHubRepo("acme/conn-other", { id: 5202 });
     server = await startGitHubMock();
     ({ page: adminA, ws: wsA } = await adminWithWorkspace(browser, contexts, "接続 管理者 A"));
     ({ page: adminB, ws: wsB } = await adminWithWorkspace(browser, contexts, "接続 管理者 B"));
@@ -368,7 +368,9 @@ test.describe.serial("ワークスペースごとの GitHub の接続", () => {
     const connection = await getConnection(adminA, wsA);
     const del = await adminA.request.delete("/api/github/connection", { params: { ws: wsA }, headers: CLIENT });
     expect(del.status(), await del.text()).toBe(200);
-    expect(await getConnection(adminA, wsA)).toMatchObject({ source: null, status: null, login: null, tokenLast4: null });
+    const disconnected = await getConnection(adminA, wsA);
+    expect(disconnected).toMatchObject({ source: null, status: null, login: null, tokenLast4: null, webhookUrl: `${origin}/api/github/webhook/${idA}` });
+    expect(disconnected.webhookSecret).toBeUndefined();
     const entries = await auditEntries(adminA, wsA, "github.disconnect");
     expect(entries).toHaveLength(1);
     expect(JSON.parse(entries[0].data)).toEqual({ login: "sen-bot", owner: "acme" });
@@ -377,8 +379,8 @@ test.describe.serial("ワークスペースごとの GitHub の接続", () => {
     expect((await adminA.request.delete("/api/github/connection", { params: { ws: wsA }, headers: CLIENT })).status()).toBe(404);
     expect(await auditEntries(adminA, wsA, "github.disconnect")).toHaveLength(1);
 
-    // 設定が無いあいだは、連携のデータは出ない（行は残っている）。GitHub 側の hook も消さない
-    expect((await bootstrap(adminA, wsA)).githubRepos).toHaveLength(0);
+    // 設定が無いあいだも、連携済みのリポジトリは画面で外せるように読み込む。GitHub 側の hook は消さない
+    expect((await bootstrap(adminA, wsA)).githubRepos).toHaveLength(1);
     expect(githubMock.hooks.filter((hook) => hook.fullName === "acme/conn-widgets")).toHaveLength(1);
     const ping = JSON.stringify({ zen: "x" });
     expect((await deliver(adminA, `/api/github/webhook/${idA}`, "ping", ping, connection.webhookSecret!)).status()).toBe(401);
@@ -391,14 +393,108 @@ test.describe.serial("ワークスペースごとの GitHub の接続", () => {
     await new Promise((resolve) => setTimeout(resolve, 2000));
     expect(githubMock.requests.length).toBe(before);
 
-    // 登録し直すと、残っていた紐づけがそのまま見える。接続のやり直しは connect として残る
+    // 登録し直すと、残っていた紐づけがそのまま見える。接続のやり直しは connect として残る（token_replace は増えない）。
+    // webhook の secret は残っているので、既存の hook がそのまま使える
     const again = await adminA.request.put("/api/github/connection", { params: { ws: wsA }, headers: CLIENT, data: { token: A3, owner: "acme", expiresAt: null } });
     expect(again.status(), await again.text()).toBe(200);
     const data = await bootstrap(adminA, wsA);
     expect(data.githubRepos).toHaveLength(1);
     expect(data.githubLinks.length).toBeGreaterThan(0);
     expect(await auditEntries(adminA, wsA, "github.connect")).toHaveLength(2);
-    expect(((await again.json()) as GitHubConnection).webhookSecret).not.toBe(connection.webhookSecret);
+    // token_replace はここまでに 2 件（差し替え 2 回）。つなぎ直しでは増えない
+    expect(await auditEntries(adminA, wsA, "github.token_replace")).toHaveLength(2);
+    expect(((await again.json()) as GitHubConnection).webhookSecret).toBe(connection.webhookSecret);
+  });
+});
+
+// 環境変数の対象（github-e2e）の接続を表に登録して外しても、環境変数のトークンに戻らない。
+// github-e2e はこのテストが作り、終わりに消す（github.spec.ts が、まっさらな github-e2e を作れるように）。
+test.describe.serial("環境変数のワークスペースで接続を外す", () => {
+  test.describe.configure({ timeout: 90_000 });
+
+  let server: Server | undefined;
+  let context: BrowserContext | undefined;
+  let admin: Page;
+  let email = "";
+  let ws = "";
+  let teamId = "";
+  let linked = false;
+
+  test.beforeAll(async ({ browser }) => {
+    resetGitHubMock();
+    for (const token of [A1, A2]) githubMock.validTokens.add(token);
+    addGitHubRepo("acme/env-widgets", { id: 5301 });
+    server = await startGitHubMock();
+    context = await browser.newContext();
+    admin = await context.newPage();
+    email = await devSignIn(admin, { name: "環境変数 管理者" });
+    const created = await admin.request.post("/api/workspaces", { headers: CLIENT, data: { name: "GitHub E2E" } });
+    expect(created.ok(), await created.text()).toBeTruthy();
+    ws = ((await created.json()) as { workspaceKey: string }).workspaceKey;
+    expect(ws, `url_key が github-e2e ではありません（実際は ${ws}）。github.spec.ts より先に実行してください`).toBe("github-e2e");
+    teamId = (await bootstrap(admin, ws)).teams[0].id;
+  });
+
+  test.afterAll(async () => {
+    // github-e2e を元の環境変数だけで動く状態に戻す：連携を外し、アカウントごとワークスペース（と接続の行）を消す
+    try {
+      if (linked) await admin.request.delete(`/api/github/repos/${teamId}`, { params: { ws }, headers: CLIENT });
+      const preview = (await (await admin.request.get("/api/me/deletion")).json()) as AccountDeletionPreview;
+      const res = await admin.request.delete("/api/me", {
+        headers: { ...CLIENT, origin: new URL(test.info().project.use.baseURL!).origin },
+        data: { confirmEmail: email, workspaces: preview.workspaces.flatMap(({ id, outcome }) => (outcome === "blocked" ? [] : [{ id, outcome }])) },
+      });
+      expect(res.ok(), await res.text()).toBeTruthy();
+    } finally {
+      await context?.close();
+      await new Promise<void>((resolve, reject) => server?.close((err) => (err ? reject(err) : resolve())) ?? resolve());
+    }
+  });
+
+  test("表の接続を外すと、環境変数のトークンには戻らず同期が止まる。つなぎ直すと connect が残って同期が戻る", async () => {
+    // 環境変数で動いている（表に行が無い）
+    expect(await getConnection(admin, ws)).toMatchObject({ source: "env", status: "active" });
+    const envLink = await admin.request.post("/api/github/repos", { params: { ws }, headers: CLIENT, data: { teamId, repo: "acme/env-widgets" } });
+    expect(envLink.status(), await envLink.text()).toBe(200);
+    linked = true;
+    await createIssue(admin, ws, teamId, "環境変数で同期");
+    await waitMockIssue("acme/env-widgets", "環境変数で同期");
+    expect(githubMock.requests.some((item) => item.method === "POST" && item.path === "/repos/acme/env-widgets/issues" && item.token === GITHUB_TOKEN)).toBe(true);
+
+    // 表に登録して、外す
+    const put = await admin.request.put("/api/github/connection", { params: { ws }, headers: CLIENT, data: { token: A1, owner: "acme", expiresAt: null } });
+    expect(put.status(), await put.text()).toBe(200);
+    const secret = ((await put.json()) as GitHubConnection).webhookSecret;
+    expect(await auditEntries(admin, ws, "github.connect")).toHaveLength(1);
+    const del = await admin.request.delete("/api/github/connection", { params: { ws }, headers: CLIENT });
+    expect(del.status(), await del.text()).toBe(200);
+
+    // 未接続になる（環境変数の接続としても見えない）。状態も無効、連携済みのリポジトリは読める
+    const disconnected = await getConnection(admin, ws);
+    expect(disconnected).toMatchObject({ source: null, status: null, login: null, owner: null, tokenLast4: null });
+    expect(disconnected.webhookSecret).toBeUndefined();
+    const status = (await (await admin.request.get("/api/github/status", { params: { ws } })).json()) as GitHubStatus;
+    expect(status.enabled).toBe(false);
+    expect((await bootstrap(admin, ws)).githubRepos).toHaveLength(1);
+
+    // 環境変数のトークンで GitHub に書き続けない
+    const before = githubMock.requests.length;
+    await createIssue(admin, ws, teamId, "外したあとの課題");
+    await new Promise((resolve) => setTimeout(resolve, 2000));
+    expect(githubMock.requests.length).toBe(before);
+    expect(githubMock.issues.some((issue) => issue.title === "外したあとの課題")).toBe(false);
+    expect(await auditEntries(admin, ws, "github.disconnect")).toHaveLength(1);
+
+    // つなぎ直す：初回と同じ connect（token_replace ではない）。secret は残り、同期が戻る
+    const again = await admin.request.put("/api/github/connection", { params: { ws }, headers: CLIENT, data: { token: A2, owner: "acme", expiresAt: null } });
+    expect(again.status(), await again.text()).toBe(200);
+    expect(((await again.json()) as GitHubConnection).webhookSecret).toBe(secret);
+    expect(await auditEntries(admin, ws, "github.connect")).toHaveLength(2);
+    expect(await auditEntries(admin, ws, "github.token_replace")).toHaveLength(0);
+    await createIssue(admin, ws, teamId, "つなぎ直したあとの課題");
+    await waitMockIssue("acme/env-widgets", "つなぎ直したあとの課題");
+    const created = githubMock.requests.filter((item) => item.method === "POST" && item.path === "/repos/acme/env-widgets/issues" && item.token === A2);
+    expect(created.length).toBeGreaterThan(0);
   });
 });
 

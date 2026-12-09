@@ -20,7 +20,7 @@ Sen のアプリ内では、ワークスペースの管理者も含めて誰も�
 - OAuth による AI 連携を解除
 - GitHub のトークンを登録（`github.connect`）
 - GitHub のトークンを差し替え（`github.token_replace`）
-- GitHub の接続を解除（`github.disconnect`）
+- GitHub の接続を解除（`github.disconnect`。接続の行は残して「解除済み」にし、環境変数のトークンにも戻りません。つなぎ直すと `github.connect` が残ります）
 - GitHub のトークンが無効になった（`github.token_invalid`）
 - GitHub のトークンが期限切れになった（`github.token_expired`）
 - GitHub リポジトリを連携

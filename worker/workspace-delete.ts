@@ -32,7 +32,8 @@ function githubHookCleanupStatement(db: D1Database, workspaceId: string, groupId
      FROM github_repos r
      JOIN workspaces w ON w.id = r.workspace_id
      LEFT JOIN github_credentials c ON c.workspace_id = r.workspace_id
-     WHERE r.workspace_id = ? AND r.hook_id IS NOT NULL`,
+     WHERE r.workspace_id = ? AND r.hook_id IS NOT NULL
+       AND (c.workspace_id IS NULL OR c.status != 'disconnected')`,
   ).bind(groupId, now, now, workspaceId);
 }
 

@@ -559,8 +559,11 @@ export function createApp() {
     const user = c.get("user");
     // 先に syncId を取ってから読む（読んでいる間の変更は次の差分取得で拾える）
     const lastSyncId = await getLastSyncId(db, ws.id);
-    // 連携の設定があれば、トークンが無効や期限切れのあいだも、紐づけは見せる
-    const githubOn = (await loadGitHubConfig(c.env, ws)) !== null;
+    // 連携の設定があれば、トークンが無効や期限切れのあいだも、紐づけは見せる。
+    // 接続を外したあと（設定が無い）も、連携済みのリポジトリが残っていれば読む（画面で「連携を外す」を出すため）
+    const githubOn =
+      (await loadGitHubConfig(c.env, ws)) !== null ||
+      (await first<{ one: number }>(db, "SELECT 1 AS one WHERE EXISTS (SELECT 1 FROM github_repos WHERE workspace_id = ?)", ws.id)) !== null;
     const [users, teams, states, labels, projects, cycles, issues, notifications, workspaces, githubRepos, githubLinks, githubPulls] = await Promise.all([
       all<never>(db, "SELECT u.*, m.role FROM users u JOIN members m ON m.user_id = u.id WHERE m.workspace_id = ? ORDER BY m.created_at", ws.id),
       all<never>(db, "SELECT * FROM teams WHERE workspace_id = ? ORDER BY created_at", ws.id),

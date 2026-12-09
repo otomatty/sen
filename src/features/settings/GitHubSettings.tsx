@@ -60,6 +60,11 @@ export function GitHubSection() {
     }
   };
 
+  // 新しく連携したり PR の自動移動を保存したりできるのは、使える接続があるあいだだけ。
+  // 管理者は接続の状態（読み込み前は status）で見る。接続を外したあとも、連携済みのリポジトリと「連携を外す」は出す
+  const usable = admin && connection ? ["env", "active", "expiring"].includes(connectionKind(connection)) : status.enabled;
+  const needsConnection = admin && !usable && teams.some((team) => !repos[team.id]);
+
   return (
     <Section
       title="GitHub 連携"
@@ -79,8 +84,15 @@ export function GitHubSection() {
           </div>
         </Field>
       )}
-      {status.enabled && teams.map((team) => {
+      {needsConnection && (
+        <p className="muted" data-testid="github-connect-first">
+          接続してから連携できます
+        </p>
+      )}
+      {teams.map((team) => {
         const repo = repos[team.id];
+        if (!repo && !usable) return null;
+        if (!admin && !status.enabled) return null;
         const teamStates = Object.values(states)
           .filter((state) => state.teamId === team.id)
           .sort((a, b) => a.position - b.position);
@@ -96,6 +108,7 @@ export function GitHubSection() {
                 teamKey={team.key}
                 states={teamStates}
                 admin={admin}
+                connected={usable}
                 webhookUrl={connection?.webhookUrl || status.webhookUrl}
                 webhookSecret={connection?.source === "table" ? (connection.webhookSecret ?? null) : null}
                 onChanged={refresh}
@@ -155,6 +168,7 @@ function LinkedRepo({
   teamKey,
   states,
   admin,
+  connected,
   webhookUrl,
   webhookSecret,
   onChanged,
@@ -163,6 +177,8 @@ function LinkedRepo({
   teamKey: string;
   states: WorkflowState[];
   admin: boolean;
+  /** 使える接続があるか。無いあいだは、Webhook の案内と PR の自動移動の保存を出さない（連携を外すだけできる） */
+  connected: boolean;
   webhookUrl: string;
   /** 表に登録した接続の secret。環境変数で動いているときは null */
   webhookSecret: string | null;
@@ -234,43 +250,45 @@ function LinkedRepo({
           </Button>
         )}
       </div>
-      <div className="github-hook" data-testid={`github-webhook-${teamKey}`}>
-        {repo.hook === "auto" ? (
-          <span>自動で作成済み</span>
-        ) : (
-          <div data-testid={`github-webhook-manual-${teamKey}`}>
-            <p>sen-bot にこのリポジトリの Admin 権限が無いため、自動で作れませんでした。</p>
-            <p>手で設定してください。</p>
-            <p>
-              URL: <code className="github-url" data-testid={`github-webhook-url-${teamKey}`}>{webhookUrl}</code>
-            </p>
-            <p>選ぶイベント: Issues、Issue comments、Pull requests。Content type は application/json です。</p>
-            {webhookSecret ? (
-              <div className="github-secret">
-                <span>secret:</span>
-                <code className="github-url" data-testid={`github-webhook-secret-${teamKey}`}>{webhookSecret}</code>
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="sm"
-                  data-testid={`github-webhook-secret-copy-${teamKey}`}
-                  onClick={() => void copyText(webhookSecret).then(() => toast("secret をコピーしました"))}
-                >
-                  コピー
-                </Button>
-              </div>
-            ) : (
-              <p>secret には、環境変数 GITHUB_WEBHOOK_SECRET の値を入れてください。</p>
-            )}
-          </div>
-        )}
-      </div>
+      {connected && (
+        <div className="github-hook" data-testid={`github-webhook-${teamKey}`}>
+          {repo.hook === "auto" ? (
+            <span>自動で作成済み</span>
+          ) : (
+            <div data-testid={`github-webhook-manual-${teamKey}`}>
+              <p>sen-bot にこのリポジトリの Admin 権限が無いため、自動で作れませんでした。</p>
+              <p>手で設定してください。</p>
+              <p>
+                URL: <code className="github-url" data-testid={`github-webhook-url-${teamKey}`}>{webhookUrl}</code>
+              </p>
+              <p>選ぶイベント: Issues、Issue comments、Pull requests。Content type は application/json です。</p>
+              {webhookSecret ? (
+                <div className="github-secret">
+                  <span>secret:</span>
+                  <code className="github-url" data-testid={`github-webhook-secret-${teamKey}`}>{webhookSecret}</code>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    data-testid={`github-webhook-secret-copy-${teamKey}`}
+                    onClick={() => void copyText(webhookSecret).then(() => toast("secret をコピーしました"))}
+                  >
+                    コピー
+                  </Button>
+                </div>
+              ) : (
+                <p>secret には、環境変数 GITHUB_WEBHOOK_SECRET の値を入れてください。</p>
+              )}
+            </div>
+          )}
+        </div>
+      )}
       <div className="github-pr">
-        <PrSelect label="下書きの PR" testId={`github-pr-draft-${teamKey}`} value={draft} states={states} disabled={!admin} onChange={setDraft} />
-        <PrSelect label="レビュー待ちの PR" testId={`github-pr-open-${teamKey}`} value={open} states={states} disabled={!admin} onChange={setOpen} />
-        <PrSelect label="マージした PR" testId={`github-pr-merged-${teamKey}`} value={merged} states={states} disabled={!admin} onChange={setMerged} />
+        <PrSelect label="下書きの PR" testId={`github-pr-draft-${teamKey}`} value={draft} states={states} disabled={!admin || !connected} onChange={setDraft} />
+        <PrSelect label="レビュー待ちの PR" testId={`github-pr-open-${teamKey}`} value={open} states={states} disabled={!admin || !connected} onChange={setOpen} />
+        <PrSelect label="マージした PR" testId={`github-pr-merged-${teamKey}`} value={merged} states={states} disabled={!admin || !connected} onChange={setMerged} />
       </div>
-      {admin && (
+      {admin && connected && (
         <div className="github-row">
           <Button type="button" data-testid={`github-pr-save-${teamKey}`} disabled={busy} onClick={() => void save()}>
             {busy ? "保存しています…" : "自動の移動を保存"}
