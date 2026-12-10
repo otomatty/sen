@@ -831,7 +831,10 @@ export function createApp() {
 
   // 毎日の cron がする、期限切れの接続の更新を、すぐ実行する
   app.post("/dev/github/expire-credentials", requireDevTools, requireUser, async (c) => {
-    return c.json({ expired: await expireGitHubCredentials(c.env) });
+    // 判定の時刻を渡せる（実時間の経過に頼らないテスト用）。省略したら今
+    const body = (await c.req.json().catch(() => ({}))) as { now?: unknown };
+    const now = typeof body.now === "number" && Number.isSafeInteger(body.now) ? body.now : Date.now();
+    return c.json({ expired: await expireGitHubCredentials(c.env, now) });
   });
 
   app.post("/dev/github/reconcile", requireUser, requireWorkspace, async (c) => {

@@ -282,6 +282,20 @@ async function handle(req: IncomingMessage, res: ServerResponse) {
   }
 
   const hookId = /^hooks\/(\d+)$/.exec(rest);
+  if (req.method === "PATCH" && hookId) {
+    const id = Number(hookId[1]);
+    const hook = githubMock.hooks.find((item) => item.id === id && item.fullName.toLowerCase() === fullName.toLowerCase());
+    if (!hook) {
+      send(404, { message: "Not Found" });
+      return;
+    }
+    const input = body as { config?: { url?: string; secret?: string; content_type?: string } };
+    if (input.config?.url) hook.url = input.config.url;
+    if (input.config?.secret) hook.secret = input.config.secret;
+    if (input.config?.content_type) hook.contentType = input.config.content_type;
+    send(200, { id: hook.id, active: hook.active, events: hook.events, config: input.config ?? {} });
+    return;
+  }
   if (req.method === "DELETE" && hookId) {
     const id = Number(hookId[1]);
     githubMock.hooks = githubMock.hooks.filter((hook) => !(hook.id === id && hook.fullName.toLowerCase() === fullName.toLowerCase()));

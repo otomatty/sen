@@ -99,6 +99,10 @@ test.describe.serial("ワークスペースごとの GitHub の接続", () => {
   });
 
   test.afterAll(async () => {
+    // リトライで同じ DB を使っても、前の試行のリポジトリ連携が残って 409 にならないよう、この spec が作った連携を外す
+    for (const [page, ws, teamId] of [[adminA, wsA, teamA], [adminB, wsB, teamB]] as const) {
+      await page?.request.delete(`/api/github/repos/${teamId}`, { params: { ws }, headers: CLIENT }).catch(() => undefined);
+    }
     for (const context of contexts) await context.close();
     await new Promise<void>((resolve, reject) => server?.close((err) => (err ? reject(err) : resolve())) ?? resolve());
   });
@@ -242,11 +246,10 @@ test.describe.serial("ワークスペースごとの GitHub の接続", () => {
     expect(blocked.status()).toBe(409);
 
     // 止まっている間は、課題を作っても GitHub へ要求しない
+    const beforeStopped = githubMock.requests.length;
     await createIssue(adminA, wsA, teamA, "止まったあとの課題");
-    await new Promise((resolve) => setTimeout(resolve, 2500));
-    const settled = githubMock.requests.length;
-    await new Promise((resolve) => setTimeout(resolve, 1500));
-    expect(githubMock.requests.length).toBe(settled);
+    await new Promise((resolve) => setTimeout(resolve, 4000));
+    expect(githubMock.requests.length).toBe(beforeStopped);
     expect(githubMock.issues.some((issue) => issue.title === "止まったあとの課題")).toBe(false);
     entries = await auditEntries(adminA, wsA, "github.token_invalid");
     expect(entries).toHaveLength(1);
@@ -334,17 +337,16 @@ test.describe.serial("ワークスペースごとの GitHub の接続", () => {
   });
 
   test("期限を過ぎた接続は expired になり、監査は 1 件だけで、同期は止まる。差し替えで戻る", async () => {
-    const expiresAt = Date.now() + 1500;
+    const expiresAt = Date.now() + 60_000;
     const put = await adminB.request.put("/api/github/connection", { params: { ws: wsB }, headers: CLIENT, data: { token: B2, owner: "octo-user", expiresAt } });
     expect(put.status(), await put.text()).toBe(200);
-    // まだ期限前
-    const early = await adminB.request.post("/api/dev/github/expire-credentials", { headers: CLIENT });
+    // 判定の時刻を渡す（実時間の経過に頼らない）。期限の直前はまだ、期限ちょうどから expired
+    const early = await adminB.request.post("/api/dev/github/expire-credentials", { headers: CLIENT, data: { now: expiresAt - 1 } });
     expect(await early.json()).toEqual({ expired: 0 });
-    await new Promise((resolve) => setTimeout(resolve, 2000));
-    const run = await adminB.request.post("/api/dev/github/expire-credentials", { headers: CLIENT });
+    const run = await adminB.request.post("/api/dev/github/expire-credentials", { headers: CLIENT, data: { now: expiresAt } });
     expect(await run.json()).toEqual({ expired: 1 });
     expect(await getConnection(adminB, wsB)).toMatchObject({ status: "expired", expiresAt, tokenLast4: "5555" });
-    const again = await adminB.request.post("/api/dev/github/expire-credentials", { headers: CLIENT });
+    const again = await adminB.request.post("/api/dev/github/expire-credentials", { headers: CLIENT, data: { now: expiresAt } });
     expect(await again.json()).toEqual({ expired: 0 });
     const entries = await auditEntries(adminB, wsB, "github.token_expired");
     expect(entries).toHaveLength(1);
@@ -520,6 +522,14 @@ test.describe.serial("環境変数のワークスペースで接続を外す", (
     expect((await deliver(admin, legacy, "issues", dropped, ENV_SECRET)).status()).toBe(202);
     await new Promise((resolve) => setTimeout(resolve, 2000));
     expect((await bootstrap(admin, ws)).issues.some((issue) => issue.title === "外したあとに届いた課題")).toBe(false);
+
+    // 解除中の配送がキューに入っていないことを確かめる：つなぎ直して同期を流したあとも、Issue 92 の取得要求が出ない
+    const reput = await admin.request.put("/api/github/connection", { params: { ws }, headers: CLIENT, data: { token: A2, owner: "acme", expiresAt: null } });
+    expect(reput.status(), await reput.text()).toBe(200);
+    await createIssue(admin, ws, teamId, "解除の確認のあとの課題");
+    await waitMockIssue("acme/env-widgets", "解除の確認のあとの課題");
+    await new Promise((resolve) => setTimeout(resolve, 2000));
+    expect(githubMock.requests.some((item) => item.method === "GET" && item.path === "/repos/acme/env-widgets/issues/92")).toBe(false);
   });
 });
 

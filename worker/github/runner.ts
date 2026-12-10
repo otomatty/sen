@@ -160,7 +160,7 @@ export class GitHubSyncRunner {
     const workspaceId = typeof body.workspaceId === "string" ? body.workspaceId : "";
     if (!workspaceId) return;
     await this.rememberWorkspace(workspaceId);
-    const cfg = await this.loadConfig(workspaceId);
+    const cfg = await this.loadConfigOrNull(workspaceId);
     const when = Date.now() + (cfg?.delayMs ?? githubSyncDelayMs(this.env));
     for (const id of stringList(body.issues)) await this.putItem(`gh:dirty:issue:${id}`, when);
     for (const id of stringList(body.comments)) await this.putItem(`gh:dirty:comment:${id}`, when);
@@ -206,7 +206,7 @@ export class GitHubSyncRunner {
     if (meta.userCheckedAt != null && Date.now() - meta.userCheckedAt < USER_CACHE_MS) {
       return { login: meta.login, error: meta.error };
     }
-    const cfg = workspaceId ? await this.loadConfig(workspaceId) : null;
+    const cfg = workspaceId ? await this.loadConfigOrNull(workspaceId) : null;
     if (!cfg) return { login: null, error: null };
     // 無効・期限切れのあいだは GitHub に問い合わせない。説明は、呼び出し側が接続の状態から作る
     if (cfg.status !== "active") return { login: null, error: null };
@@ -245,7 +245,16 @@ export class GitHubSyncRunner {
     // nextAt を消してアラームを入れ直さない（recomputeNext だと、期限が来ている印ですぐ鳴り続ける）。
     const runnable = await this.lock(async () => {
       const meta = await this.loadMeta();
-      if (await this.isCurrentTarget(meta.workspaceId)) return true;
+      let current: boolean;
+      try {
+        current = await this.isCurrentTarget(meta.workspaceId);
+      } catch {
+        // 設定を読めなかった。対象外とは決めず、順番待ちは残して少し待ってから再予約する
+        await this.saveMeta({ ...meta, nextAt: Date.now() + RETRY_MS[0] });
+        await this.signal();
+        return false;
+      }
+      if (current) return true;
       await this.saveMeta({ ...meta, nextAt: null });
       await this.signal();
       return false;
@@ -296,8 +305,14 @@ export class GitHubSyncRunner {
           });
         });
       }
-      // 表のトークンが 401 で無効になったときは、印を残したまま止める（試行回数も増やさない）
-      if (gh?.status === 401 && !(await this.isCurrentTarget(workspaceId))) return true;
+      // 接続が解除・無効・期限切れになっていたら、印を残したまま止める（試行回数も増やさない）。
+      // 設定を読めないときも対象外とは決めず、印の時刻だけ遅らせて止める（すぐ鳴り直さないため）。
+      try {
+        if (!(await this.isCurrentTarget(workspaceId))) return true;
+      } catch {
+        await this.ifCurrent(job, () => this.storage.put<QueueItem>(job.key, { ...job.item, nextAt: Date.now() + RETRY_MS[0] }));
+        return true;
+      }
       const delay = RETRY_MS[job.item.attempts];
       if (delay === undefined) {
         if (!(await this.isCurrent(job))) return false;
@@ -316,7 +331,7 @@ export class GitHubSyncRunner {
     const meta = await this.loadMeta();
     const workspaceId = meta.workspaceId;
     if (!workspaceId || !this.env.DB) return;
-    const cfg = await this.loadConfig(workspaceId);
+    const cfg = await this.loadConfigOrNull(workspaceId);
     const reason = (cfg && cfg.token && message.includes(cfg.token) ? "GitHub との同期に失敗しました" : message).slice(0, 500);
     try {
       const { ensureMigrated, first } = await import("../db");
@@ -378,9 +393,15 @@ export class GitHubSyncRunner {
     return cfg !== null && cfg.status === "active";
   }
 
-  private async loadConfig(workspaceId: string): Promise<GitHubConfig | null> {
+  /** 読み込みの失敗は例外のまま伝える。「接続なし」と取り違えて順番待ちやアラームを消さないため */
+  private loadConfig(workspaceId: string): Promise<GitHubConfig | null> {
+    return loadGitHubConfigForWorkspace(this.env, workspaceId);
+  }
+
+  /** 失敗しても続けてよい呼び出し用（設定は補助でしか使わない） */
+  private async loadConfigOrNull(workspaceId: string): Promise<GitHubConfig | null> {
     try {
-      return await loadGitHubConfigForWorkspace(this.env, workspaceId);
+      return await this.loadConfig(workspaceId);
     } catch (e) {
       console.error("github config failed", e instanceof Error ? e.name : "error");
       return null;

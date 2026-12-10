@@ -9,8 +9,9 @@ import { auditStatement } from "../audit";
 import { all, first, stmt } from "../db";
 import type { Env, WorkspaceRow } from "../env";
 import { MutationError } from "../mutations";
-import { GitHubError, getAccount, getOrg, getUser } from "./api";
+import { GitHubError, getAccount, getOrg, getUser, updateHookSecret } from "./api";
 import {
+  canDecryptSecret,
   githubApiOrigin,
   githubRealtime,
   githubWebhookUrl,
@@ -24,6 +25,7 @@ import { GITHUB_KEY_VERSION, GitHubKeyError, decryptSecret, encryptSecret, githu
 const TOKEN_MAX_LENGTH = 255;
 const OWNER_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,38}$/;
 const INVALID_TOKEN_MESSAGE = "GitHub のトークンが無効です";
+const KEY_CHANGED_MESSAGE = "暗号化の鍵が変わったため、トークンを読めません。トークンを登録し直してください";
 
 export const STATUS_MESSAGES: Record<Exclude<GitHubCredentialStatus, "active">, string> = {
   invalid: "GitHub のトークンが無効です。設定で新しいトークンを登録してください",
@@ -56,12 +58,16 @@ export async function saveGitHubConnection(
   const login = await verifyToken(auth);
   await verifyOwner(auth, owner);
 
+  // 鍵（GITHUB_TOKEN_KEY）を替えたあとは、既存の Webhook secret を今の鍵で読めない。そのままだと同期が invalid のまま戻らないので、新しい secret に置き換える
+  const existing = await first<GitHubCredentialRow>(env.DB, "SELECT * FROM github_credentials WHERE workspace_id = ?", ws.id);
+  const replaceSecret = !existing || !(await canDecryptSecret(env, ws.id, existing.webhook_secret_ciphertext, existing.webhook_secret_iv));
+  const newSecret = randomHex32();
   let sealedToken;
   let sealedSecret;
   try {
     sealedToken = await encryptSecret(env, ws.id, token);
-    // 初めてのときだけ使われる。差し替えのときは、既存の secret をそのまま残す
-    sealedSecret = await encryptSecret(env, ws.id, randomHex32());
+    // 初めてのときと、既存の secret を読めないときだけ使われる。そうでなければ既存の secret をそのまま残す
+    sealedSecret = await encryptSecret(env, ws.id, newSecret);
   } catch (e) {
     if (e instanceof GitHubKeyError) fail(e.message, 503);
     throw e;
@@ -73,28 +79,38 @@ export async function saveGitHubConnection(
     auditStatement(db, {
       workspaceId: ws.id, actorId: userId, action: "github.connect", ip, now,
       data: { login, owner, tokenLast4: last4, expiresAt },
-    }, ["NOT EXISTS (SELECT 1 FROM github_credentials WHERE workspace_id = ? AND status != 'disconnected')", ws.id]),
+    }, ["EXISTS (SELECT 1 FROM workspaces WHERE id = ?) AND NOT EXISTS (SELECT 1 FROM github_credentials WHERE workspace_id = ? AND status != 'disconnected')", ws.id, ws.id]),
     stmt(db,
       `INSERT INTO audit_logs (id, workspace_id, actor_id, via, action, target_type, target_id, data, ip_address, created_at)
        SELECT ?, workspace_id, ?, NULL, 'github.token_replace', NULL, NULL,
          json_object('tokenLast4', json_object('from', token_last4, 'to', ?), 'login', ?, 'owner', ?, 'expiresAt', ?), ?, ?
-       FROM github_credentials WHERE workspace_id = ? AND status != 'disconnected'`,
-      crypto.randomUUID(), userId, last4, login, owner, expiresAt, ip ?? null, now, ws.id,
+       FROM github_credentials WHERE workspace_id = ? AND status != 'disconnected'
+         AND EXISTS (SELECT 1 FROM workspaces WHERE id = ?)`,
+      crypto.randomUUID(), userId, last4, login, owner, expiresAt, ip ?? null, now, ws.id, ws.id,
     ),
+    // ワークスペースが消えていたら行を作らない（削除との競合）
     stmt(db,
       `INSERT INTO github_credentials (
          workspace_id, token_ciphertext, token_iv, key_version, token_last4, github_login, owner, expires_at,
          status, last_error, last_checked_at, webhook_secret_ciphertext, webhook_secret_iv, created_by, created_at, updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', NULL, ?, ?, ?, ?, ?, ?)
+       ) SELECT ?, ?, ?, ?, ?, ?, ?, ?, 'active', NULL, ?, ?, ?, ?, ?, ?
+       WHERE EXISTS (SELECT 1 FROM workspaces WHERE id = ?)
        ON CONFLICT(workspace_id) DO UPDATE SET
          token_ciphertext = excluded.token_ciphertext, token_iv = excluded.token_iv, key_version = excluded.key_version,
          token_last4 = excluded.token_last4, github_login = excluded.github_login, owner = excluded.owner,
          expires_at = excluded.expires_at, status = 'active', last_error = NULL,
-         last_checked_at = excluded.last_checked_at, updated_at = excluded.updated_at`,
+         last_checked_at = excluded.last_checked_at, updated_at = excluded.updated_at,
+         webhook_secret_ciphertext = CASE WHEN ? = 1 THEN excluded.webhook_secret_ciphertext ELSE github_credentials.webhook_secret_ciphertext END,
+         webhook_secret_iv = CASE WHEN ? = 1 THEN excluded.webhook_secret_iv ELSE github_credentials.webhook_secret_iv END`,
       ws.id, sealedToken.ciphertext, sealedToken.iv, GITHUB_KEY_VERSION, last4, login, owner, expiresAt,
       now, sealedSecret.ciphertext, sealedSecret.iv, userId, now, now,
+      ws.id, replaceSecret ? 1 : 0, replaceSecret ? 1 : 0,
     ),
   ]);
+  const saved = await first<{ workspace_id: string }>(db, "SELECT workspace_id FROM github_credentials WHERE workspace_id = ?", ws.id);
+  if (!saved) fail("ワークスペースが見つかりません", 404);
+  // 置き換えたときは、自動で作った hook の secret も新しくする（失敗してもログだけ。手動の hook は画面の secret を設定し直してもらう）
+  if (existing && replaceSecret) await refreshHookSecrets(env, ws.id, { token, apiOrigin: auth.apiOrigin }, newSecret, origin);
   // 無効や期限切れで止まっていた同期を、続きから流す
   await wakeGitHub(env, ws.id);
   return buildConnection(env, ws, origin);
@@ -164,6 +180,28 @@ export async function expireGitHubCredentials(env: Env, now = Date.now()): Promi
   return due.length;
 }
 
+/** hook を自動で作ったリポジトリの hook に、新しい secret を設定する。ベストエフォート */
+async function refreshHookSecrets(env: Env, workspaceId: string, auth: GitHubAuth, secret: string, origin: string): Promise<void> {
+  try {
+    const repos = await all<{ full_name: string; hook_id: number }>(
+      env.DB, "SELECT full_name, hook_id FROM github_repos WHERE workspace_id = ? AND hook_id IS NOT NULL", workspaceId,
+    );
+    for (const repo of repos) {
+      const slash = repo.full_name.indexOf("/");
+      if (slash <= 0) continue;
+      try {
+        await updateHookSecret(auth, repo.full_name.slice(0, slash), repo.full_name.slice(slash + 1), repo.hook_id, {
+          url: githubWebhookUrl(origin, workspaceId), secret,
+        });
+      } catch (e) {
+        console.error("github hook secret update failed", e instanceof GitHubError ? e.status : e instanceof Error ? e.name : "error");
+      }
+    }
+  } catch (e) {
+    console.error("github hook secret update failed", e instanceof Error ? e.name : "error");
+  }
+}
+
 /** 順番待ちを止めていたワークスペースの Durable Object を起こす。REALTIME が無いときは何もしない */
 async function wakeGitHub(env: Env, workspaceId: string): Promise<void> {
   try {
@@ -176,7 +214,13 @@ async function wakeGitHub(env: Env, workspaceId: string): Promise<void> {
 async function buildConnection(env: Env, ws: WorkspaceRow, origin: string): Promise<GitHubConnection> {
   const row = await first<GitHubCredentialRow>(env.DB, "SELECT * FROM github_credentials WHERE workspace_id = ?", ws.id);
   if (row && row.status !== "disconnected") {
-    const status: GitHubCredentialStatus = row.status === "invalid" || row.status === "expired" ? row.status : "active";
+    let status: GitHubCredentialStatus = row.status === "invalid" || row.status === "expired" ? row.status : "active";
+    let lastError = row.last_error;
+    // 同期側（config.ts の fromRow）と同じく、今の鍵でトークンを読めなければ invalid として見せる。DB は変えない
+    if (!(await canDecryptSecret(env, ws.id, row.token_ciphertext, row.token_iv))) {
+      status = "invalid";
+      lastError = KEY_CHANGED_MESSAGE;
+    }
     const connection: GitHubConnection = {
       source: "table",
       status,
@@ -184,7 +228,7 @@ async function buildConnection(env: Env, ws: WorkspaceRow, origin: string): Prom
       owner: row.owner,
       tokenLast4: row.token_last4,
       expiresAt: row.expires_at,
-      lastError: row.last_error,
+      lastError,
       lastCheckedAt: row.last_checked_at,
       webhookUrl: githubWebhookUrl(origin, ws.id),
     };
@@ -225,7 +269,7 @@ function readOwner(value: unknown): string {
 
 function readExpiresAt(value: unknown, now: number): number | null {
   if (value === undefined || value === null) return null;
-  if (typeof value !== "number" || !Number.isSafeInteger(value) || value <= now) fail("期限は未来の日時にしてください");
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value <= now || Number.isNaN(new Date(value).getTime())) fail("期限は未来の日時にしてください");
   return value;
 }
 

@@ -116,6 +116,13 @@ export function createHook(
   });
 }
 
+/** hook の secret を差し替える。url と content_type は渡し直す（config は丸ごと置き換わるため） */
+export function updateHookSecret(cfg: GitHubAuth, owner: string, repo: string, hookId: number, hook: { url: string; secret: string }): Promise<GhHook> {
+  return request(cfg, "PATCH", `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/hooks/${hookId}`, {
+    config: { url: hook.url, content_type: "json", secret: hook.secret, insecure_ssl: "0" },
+  });
+}
+
 export function deleteHook(cfg: GitHubAuth, owner: string, repo: string, hookId: number): Promise<void> {
   return request(cfg, "DELETE", `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/hooks/${hookId}`);
 }

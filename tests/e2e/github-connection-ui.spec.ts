@@ -46,6 +46,8 @@ test.describe.serial("GitHub 連携の接続の画面", () => {
   });
 
   test.afterAll(async () => {
+    // リトライで同じ DB を使っても 409 にならないよう、この spec が作った連携を外す（無ければ無視）
+    await admin?.request.delete(`/api/github/repos/${teamId}`, { params: { ws }, headers: CLIENT }).catch(() => undefined);
     for (const context of contexts) await context.close();
     await new Promise<void>((resolve, reject) => server?.close((err) => (err ? reject(err) : resolve())) ?? resolve());
   });
@@ -119,7 +121,7 @@ test.describe.serial("GitHub 連携の接続の画面", () => {
     const key = (await bootstrap(admin)).teams[0].key;
     const manual = admin.getByTestId(`github-webhook-manual-${key}`);
     await expect(manual).toBeVisible();
-    await expect(manual).toContainText("Admin 権限が無いため、自動で作れませんでした");
+    await expect(manual).toContainText("Webhook を自動で作れませんでした。sen-bot にこのリポジトリの Admin 権限があるか確かめてください");
     const current = await connection();
     await expect(admin.getByTestId(`github-webhook-secret-${key}`)).toHaveText(current.webhookSecret!);
     await expect(admin.getByTestId(`github-webhook-url-${key}`)).toHaveText(current.webhookUrl);
@@ -131,8 +133,11 @@ test.describe.serial("GitHub 連携の接続の画面", () => {
     await admin.getByTestId("github-connection-replace").click();
     await admin.getByTestId("github-connection-token").fill(T2);
     await admin.getByTestId("github-connection-no-expiry").uncheck();
-    const date = new Date(Date.now() + 10 * 86_400_000);
-    const value = `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
+    // 日付はブラウザーの時刻（Asia/Tokyo 固定）で作る。Node のローカル時刻だと、UTC の 15:00 以降に 1 日ずれる
+    const value = await admin.evaluate(() => {
+      const date = new Date(Date.now() + 10 * 86_400_000);
+      return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
+    });
     await admin.getByTestId("github-connection-expires").fill(value);
     await admin.getByTestId("github-connection-save").click();
     await expect(admin.getByTestId("toast").filter({ hasText: "差し替えました" })).toBeVisible();
@@ -176,10 +181,11 @@ test.describe.serial("GitHub 連携の接続の画面", () => {
   });
 
   test("期限切れの接続は、期限切れと出る", async () => {
-    const put = await admin.request.put("/api/github/connection", { params: { ws }, headers: CLIENT, data: { token: T3, owner: "acme", expiresAt: Date.now() + 1200 } });
+    const expiresAt = Date.now() + 60_000;
+    const put = await admin.request.put("/api/github/connection", { params: { ws }, headers: CLIENT, data: { token: T3, owner: "acme", expiresAt } });
     expect(put.ok(), await put.text()).toBeTruthy();
-    await new Promise((resolve) => setTimeout(resolve, 1800));
-    const run = await admin.request.post("/api/dev/github/expire-credentials", { headers: CLIENT });
+    // 判定の時刻を渡す（実時間の経過に頼らない）
+    const run = await admin.request.post("/api/dev/github/expire-credentials", { headers: CLIENT, data: { now: expiresAt } });
     expect(((await run.json()) as { expired: number }).expired).toBeGreaterThanOrEqual(1);
     await admin.reload();
     await expect(admin.getByTestId("github-connection-invalid")).toContainText("期限が切れました");

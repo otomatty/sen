@@ -95,6 +95,17 @@ export async function loadGitHubConfigForWorkspace(env: Env, workspaceId: string
   return ws ? loadGitHubConfig(env, ws) : null;
 }
 
+/** 今の鍵で復号できるか。鍵が無い・違うときは false（原因は鍵の設定なので、例外は出さない） */
+export async function canDecryptSecret(env: Env, workspaceId: string, ciphertext: string, iv: string): Promise<boolean> {
+  try {
+    await decryptSecret(env, workspaceId, ciphertext, iv);
+    return true;
+  } catch (e) {
+    console.error("github credential decrypt failed", e instanceof Error ? e.name : "error");
+    return false;
+  }
+}
+
 async function fromRow(env: Env, ws: { id: string; url_key: string }, row: GitHubCredentialRow): Promise<GitHubConfig> {
   let token = "";
   let webhookSecret = "";

@@ -1,6 +1,6 @@
 import { create } from "zustand";
 import type { GitHubConnection } from "../../shared/types";
-import { api } from "../lib/api";
+import { ApiError, api } from "../lib/api";
 
 /** 期限が近いとみなす日数 */
 export const GITHUB_EXPIRY_WARN_DAYS = 14;
@@ -29,8 +29,12 @@ export const useGitHubConnection = create<GitHubConnectionState>((set) => ({
       const connection = await api<GitHubConnection>(`/api/github/connection?ws=${encodeURIComponent(wsKey)}`);
       if (mine === generation) set({ wsKey, connection });
       return connection;
-    } catch {
-      if (mine === generation) set({ wsKey, connection: null });
+    } catch (e) {
+      if (mine === generation) {
+        // 同じワークスペースの再取得で通信エラーや 5xx のときは、直前の接続を保つ。401/403/404 は権限や対象を失ったので null
+        const lost = e instanceof ApiError && (e.status === 401 || e.status === 403 || e.status === 404);
+        set((s) => (s.wsKey === wsKey && !lost ? { wsKey, connection: s.connection } : { wsKey, connection: null }));
+      }
       return null;
     }
   },

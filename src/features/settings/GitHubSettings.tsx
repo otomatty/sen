@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { GitHubConnection, GitHubConnectionRequest, GitHubRepo, GitHubStatus, WorkflowState } from "../../../shared/types";
 import { useIsAdmin } from "../../app/hooks";
 import { ApiError, api } from "../../lib/api";
@@ -13,6 +13,20 @@ import { copyText } from "../../lib/utils";
 import { Field, Section } from "./parts";
 
 /** 設定 → ワークスペースの「GitHub 連携」。対象のワークスペースだけで出す */
+/** 応答を待つあいだにワークスペースを切り替えた（またはアンマウントした）あとかどうか。古い応答で新しい状態を上書きしないために使う */
+function useStillInWorkspace(wsKey: string): () => boolean {
+  const latest = useRef(wsKey);
+  latest.current = wsKey;
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+  return () => mounted.current && latest.current === wsKey;
+}
+
 export function GitHubSection() {
   const isDemo = typeof __SEN_DEMO__ !== "undefined" && __SEN_DEMO__;
   const wsKey = useData((s) => s.workspace?.urlKey ?? "");
@@ -128,12 +142,14 @@ export function GitHubSection() {
 function LinkForm({ wsKey, teamId, teamKey, onLinked }: { wsKey: string; teamId: string; teamKey: string; onLinked: () => Promise<void> }) {
   const [repo, setRepo] = useState("");
   const [busy, setBusy] = useState(false);
+  const stillHere = useStillInWorkspace(wsKey);
   const submit = async () => {
     const name = repo.trim();
     if (!name || busy) return;
     setBusy(true);
     try {
       await api(`/api/github/repos?ws=${encodeURIComponent(wsKey)}`, { method: "POST", body: { teamId, repo: name } });
+      if (!stillHere()) return;
       setRepo("");
       await onLinked();
       toast("リポジトリを連携しました");
@@ -185,6 +201,7 @@ function LinkedRepo({
   onChanged: () => Promise<void>;
 }) {
   const wsKey = useData((s) => s.workspace?.urlKey ?? "");
+  const stillHere = useStillInWorkspace(wsKey);
   const [draft, setDraft] = useState(repo.prDraftStateId ?? "");
   const [open, setOpen] = useState(repo.prOpenStateId ?? "");
   const [merged, setMerged] = useState(repo.prMergedStateId ?? "");
@@ -208,6 +225,7 @@ function LinkedRepo({
           prMergedStateId: merged || null,
         },
       });
+      if (!stillHere()) return;
       await onChanged();
       toast("保存しました");
     } catch (e) {
@@ -229,6 +247,7 @@ function LinkedRepo({
     setBusy(true);
     try {
       await api(`/api/github/repos/${repo.teamId}?ws=${encodeURIComponent(wsKey)}`, { method: "DELETE" });
+      if (!stillHere()) return;
       await onChanged();
       toast("連携を外しました");
     } catch (e) {
@@ -256,7 +275,7 @@ function LinkedRepo({
             <span>自動で作成済み</span>
           ) : (
             <div data-testid={`github-webhook-manual-${teamKey}`}>
-              <p>sen-bot にこのリポジトリの Admin 権限が無いため、自動で作れませんでした。</p>
+              <p>Webhook を自動で作れませんでした。sen-bot にこのリポジトリの Admin 権限があるか確かめてください。</p>
               <p>手で設定してください。</p>
               <p>
                 URL: <code className="github-url" data-testid={`github-webhook-url-${teamKey}`}>{webhookUrl}</code>
@@ -366,6 +385,7 @@ function ConnectionField({
   const [owner, setOwner] = useState("");
   const [date, setDate] = useState("");
   const [noExpiry, setNoExpiry] = useState(true);
+  const stillHere = useStillInWorkspace(wsKey);
 
   if (!connection) {
     return (
@@ -402,6 +422,7 @@ function ConnectionField({
     const body: GitHubConnectionRequest = { token: token.trim(), owner: owner.trim(), expiresAt };
     try {
       const next = await api<GitHubConnection>(`/api/github/connection?ws=${encodeURIComponent(wsKey)}`, { method: "PUT", body });
+      if (!stillHere()) return;
       setConnection(wsKey, next);
       close();
       toast(replacing ? "差し替えました。古いトークンは、GitHub の設定から取り消してください。" : "接続しました");
@@ -426,6 +447,7 @@ function ConnectionField({
     setBusy(true);
     try {
       await api(`/api/github/connection?ws=${encodeURIComponent(wsKey)}`, { method: "DELETE" });
+      if (!stillHere()) return;
       close();
       await onChanged();
       toast("接続を外しました");
