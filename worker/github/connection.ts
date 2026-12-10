@@ -216,8 +216,13 @@ async function buildConnection(env: Env, ws: WorkspaceRow, origin: string): Prom
   if (row && row.status !== "disconnected") {
     let status: GitHubCredentialStatus = row.status === "invalid" || row.status === "expired" ? row.status : "active";
     let lastError = row.last_error;
-    // 同期側（config.ts の fromRow）と同じく、今の鍵でトークンを読めなければ invalid として見せる。DB は変えない
-    if (!(await canDecryptSecret(env, ws.id, row.token_ciphertext, row.token_iv))) {
+    // 同期側（config.ts の fromRow）と同じく、今の鍵でトークンか Webhook secret のどちらかを読めなければ invalid として見せる。DB は変えない
+    let webhookSecret: string | undefined;
+    try {
+      await decryptSecret(env, ws.id, row.token_ciphertext, row.token_iv);
+      webhookSecret = await decryptSecret(env, ws.id, row.webhook_secret_ciphertext, row.webhook_secret_iv);
+    } catch (e) {
+      console.error("github credential decrypt failed", e instanceof Error ? e.name : "error");
       status = "invalid";
       lastError = KEY_CHANGED_MESSAGE;
     }
@@ -232,11 +237,7 @@ async function buildConnection(env: Env, ws: WorkspaceRow, origin: string): Prom
       lastCheckedAt: row.last_checked_at,
       webhookUrl: githubWebhookUrl(origin, ws.id),
     };
-    try {
-      connection.webhookSecret = await decryptSecret(env, ws.id, row.webhook_secret_ciphertext, row.webhook_secret_iv);
-    } catch (e) {
-      console.error("github webhook secret decrypt failed", e instanceof Error ? e.name : "error");
-    }
+    if (webhookSecret !== undefined) connection.webhookSecret = webhookSecret;
     return connection;
   }
   // 解除済みの行があるときは、環境変数にも戻らない（loadGitHubConfig が null を返す）
