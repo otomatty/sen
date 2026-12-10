@@ -306,6 +306,23 @@ test.describe.serial("GitHub 連携の接続の画面", () => {
     await page.close();
   });
 
+  test("初回の取得に失敗すると、読み込めなかった旨と再読み込みのボタンが出て、押すと接続が出る", async () => {
+    const page = await admin.context().newPage();
+    let fail = true;
+    await page.route("**/api/github/connection?*", (route) => {
+      if (route.request().method() === "GET" && fail) return route.fulfill({ status: 500, contentType: "application/json", body: "{}" });
+      return route.continue();
+    });
+    await page.goto(`/${ws}/settings/workspace`);
+    await dismissWelcome(page);
+    await expect(page.getByTestId("github-connection-load-failed")).toContainText("接続の状態を読み込めませんでした。");
+    fail = false;
+    await page.getByTestId("github-connection-retry").click();
+    await expect(page.getByTestId("github-connection-load-failed")).toHaveCount(0);
+    await expect(page.getByTestId("github-connection")).toBeVisible();
+    await page.close();
+  });
+
   async function connection(): Promise<GitHubConnection> {
     const res = await admin.request.get("/api/github/connection", { params: { ws } });
     expect(res.ok(), await res.text()).toBeTruthy();

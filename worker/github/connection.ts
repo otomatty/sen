@@ -195,6 +195,15 @@ async function refreshHookSecrets(env: Env, workspaceId: string, auth: GitHubAut
         });
       } catch (e) {
         console.error("github hook secret update failed", e instanceof GitHubError ? e.status : e instanceof Error ? e.name : "error");
+        // 更新できなかった hook は手動の表示に切り替える（古い secret のまま 401 が続くのを防ぐ）
+        try {
+          await stmt(env.DB,
+            "UPDATE github_repos SET hook_id = NULL WHERE workspace_id = ? AND full_name = ? AND hook_id = ?",
+            workspaceId, repo.full_name, repo.hook_id,
+          ).run();
+        } catch (e2) {
+          console.error("github hook id clear failed", e2 instanceof Error ? e2.name : "error");
+        }
       }
     }
   } catch (e) {

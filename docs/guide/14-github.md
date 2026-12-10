@@ -236,7 +236,7 @@ Webhook は自動で作られます。
 
 サーバーの暗号化の鍵（GITHUB_TOKEN_KEY）を替えたら、トークンを登録し直してください。
 
-そのとき secret も新しくなります。自動で作った Webhook には新しい secret を設定し直します。手で作った Webhook は、画面に出る新しい secret を設定し直してください。
+そのとき secret も新しくなります。自動で作った Webhook には新しい secret を設定し直します。手で作った Webhook は、画面に出る新しい secret を設定し直してください。自動で更新できなかった Webhook は手動の表示に変わります。GitHub にある既存の Webhook の secret を貼り直してください。不要になったら GitHub で消してください（連携を外しても自動では消えません）。
 
 Issues が無効なリポジトリは連携できません。
 

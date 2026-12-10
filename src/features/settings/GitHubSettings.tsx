@@ -379,6 +379,8 @@ function ConnectionField({
   onChanged: () => Promise<void>;
 }) {
   const setConnection = useGitHubConnection((s) => s.set);
+  const loadConnection = useGitHubConnection((s) => s.load);
+  const loadFailed = useGitHubConnection((s) => s.wsKey === wsKey && s.failed);
   const [editing, setEditing] = useState(false);
   const [busy, setBusy] = useState(false);
   const [token, setToken] = useState("");
@@ -386,6 +388,19 @@ function ConnectionField({
   const [date, setDate] = useState("");
   const [noExpiry, setNoExpiry] = useState(true);
   const stillHere = useStillInWorkspace(wsKey);
+
+  if (!connection && loadFailed) {
+    return (
+      <Field label="接続">
+        <div className="github-connection" data-testid="github-connection-load-failed">
+          <span className="muted">接続の状態を読み込めませんでした。</span>{" "}
+          <button type="button" className="btn" data-testid="github-connection-retry" onClick={() => void loadConnection(wsKey)}>
+            もう一度読み込む
+          </button>
+        </div>
+      </Field>
+    );
+  }
 
   if (!connection) {
     return (

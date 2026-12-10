@@ -8,6 +8,8 @@ export const GITHUB_EXPIRY_WARN_DAYS = 14;
 interface GitHubConnectionState {
   wsKey: string | null;
   connection: GitHubConnection | null;
+  /** 初回取得に失敗して接続を持てていない */
+  failed: boolean;
   /** 管理者だけが呼ぶ。失敗したら null（帯は出さない） */
   load: (wsKey: string) => Promise<GitHubConnection | null>;
   set: (wsKey: string, connection: GitHubConnection | null) => void;
@@ -23,28 +25,29 @@ let generation = 0;
 export const useGitHubConnection = create<GitHubConnectionState>((set) => ({
   wsKey: null,
   connection: null,
+  failed: false,
   load: async (wsKey) => {
     const mine = ++generation;
     try {
       const connection = await api<GitHubConnection>(`/api/github/connection?ws=${encodeURIComponent(wsKey)}`);
-      if (mine === generation) set({ wsKey, connection });
+      if (mine === generation) set({ wsKey, connection, failed: false });
       return connection;
     } catch (e) {
       if (mine === generation) {
         // 同じワークスペースの再取得で通信エラーや 5xx のときは、直前の接続を保つ。401/403/404 は権限や対象を失ったので null
         const lost = e instanceof ApiError && (e.status === 401 || e.status === 403 || e.status === 404);
-        set((s) => (s.wsKey === wsKey && !lost ? { wsKey, connection: s.connection } : { wsKey, connection: null }));
+        set((s) => (s.wsKey === wsKey && !lost ? { wsKey, connection: s.connection, failed: s.failed } : { wsKey, connection: null, failed: true }));
       }
       return null;
     }
   },
   set: (wsKey, connection) => {
     generation++;
-    set({ wsKey, connection });
+    set({ wsKey, connection, failed: false });
   },
   clear: () => {
     generation++;
-    set({ wsKey: null, connection: null });
+    set({ wsKey: null, connection: null, failed: false });
   },
 }));
 
