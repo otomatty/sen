@@ -100,7 +100,10 @@ test.describe.serial("GitHub 連携の設定", () => {
     expect(await otherStatus.json()).toMatchObject({ enabled: false, login: null, error: null, webhookUrl: "" });
     await page.goto(`/${other}/settings/workspace`);
     await expect(page.getByRole("heading", { name: "ワークスペース" })).toBeVisible();
-    await expect(page.getByTestId("github-section")).toHaveCount(0);
+    // 管理者には、接続していなくても区画が出る（接続の欄だけ。リポジトリの連携は出ない）
+    await expect(page.getByTestId("github-section")).toBeVisible();
+    await expect(page.getByTestId("github-connection-none")).toBeVisible();
+    await expect(page.getByTestId("github-login")).toHaveCount(0);
   });
 
   test("管理者が連携すると Webhook が作られ、自動の移動の初期値になる", async () => {

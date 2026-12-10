@@ -30,6 +30,8 @@ if (!process.env.TEST_WORKER_INDEX) {
       "GITHUB_TOKEN=e2e-github-token",
       "GITHUB_WEBHOOK_SECRET=e2e-github-webhook-secret",
       "GITHUB_SYNC_DELAY_MS=200",
+      // ワークスペースごとのトークンの暗号化（base64 の 32 バイト。E2E 専用の固定値）
+      "GITHUB_TOKEN_KEY=c2VuLWUyZS1naXRodWItdG9rZW4ta2V5LTMyYnl0ZXM=",
       githubOriginLine,
       "",
     ].join("\n"),

@@ -7,7 +7,7 @@ import type { Change } from "../sync";
 import { loadWorkspace, resolveGitHubActor } from "./actor";
 import { GitHubError, getPull, type GhPull } from "./api";
 import { applyGitHubChanges, commitGitHubChanges } from "./apply";
-import { githubConfig } from "./config";
+import { loadGitHubConfigForWorkspace } from "./config";
 import type { GitHubPullEvent } from "./events";
 import { advanceStateId, splitFullName, type WorkflowStateRef } from "./merge";
 import { extractPullReferences, pullLinkState, toPullEvent } from "./pulls";
@@ -70,8 +70,10 @@ export async function syncPull(ctx: PullSyncCtx, payload: GitHubPullEvent | null
   );
   if (!repo) return;
   const parts = splitFullName(repo.full_name);
-  const cfg = githubConfig(ctx.env);
+  const cfg = await loadGitHubConfigForWorkspace(ctx.env, ctx.workspaceId);
   if (!parts || !cfg) return;
+  // 処理の途中でトークンが止まったときは、印を捨てずにやり直す
+  if (cfg.status !== "active") throw new Error("GitHub のトークンが使えません");
   let remote: GhPull;
   try {
     remote = await getPull(cfg, parts.owner, parts.repo, event.pull_request.number);

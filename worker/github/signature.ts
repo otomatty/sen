@@ -21,9 +21,14 @@ export async function acceptGitHubWebhook(request: Request, env: GitHubWebhookEn
   if (!githubWebhookReady(env)) {
     return Response.json({ error: "GitHub 連携は設定されていません" }, { status: 503 });
   }
+  return acceptSignedWebhook(request, env.GITHUB_WEBHOOK_SECRET!.trim());
+}
+
+/** ワークスペースごとの secret で署名を確かめる。secret が空（行が無い・復号できない）のときは 401 */
+export async function acceptSignedWebhook(request: Request, secret: string): Promise<Response | { raw: string }> {
   const raw = await request.text();
   const signature = request.headers.get("x-hub-signature-256");
-  if (!(await verifyGitHubSignature(env.GITHUB_WEBHOOK_SECRET!.trim(), raw, signature))) {
+  if (!secret || !(await verifyGitHubSignature(secret, raw, signature))) {
     return Response.json({ error: "署名が正しくありません" }, { status: 401 });
   }
   return { raw };

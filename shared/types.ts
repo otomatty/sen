@@ -575,6 +575,38 @@ export interface GitHubStatus {
   webhookUrl: string;
 }
 
+/**
+ * GET /api/github/connection の応答（管理者だけ）。ワークスペースごとの GitHub の接続（sen-bot の fine-grained PAT）。
+ * トークン本体は返さない。
+ */
+export interface GitHubConnection {
+  /** table: 画面から登録した接続。env: 環境変数で動いている（移行のあいだ）。null: 接続が無い */
+  source: "table" | "env" | null;
+  /** invalid: GitHub が 401 を返した。expired: 管理者が入れた期限を過ぎた。接続が無いときは null */
+  status: "active" | "invalid" | "expired" | null;
+  /** トークンの持ち主の GitHub ユーザー名 */
+  login: string | null;
+  /** 連携先の Organization（またはユーザー） */
+  owner: string | null;
+  tokenLast4: string | null;
+  /** 管理者が入れた期限（ミリ秒）。無期限は null */
+  expiresAt: number | null;
+  lastError: string | null;
+  lastCheckedAt: number | null;
+  /** このワークスペースの Webhook の受け口 */
+  webhookUrl: string;
+  /** hook を手で登録してもらうときの secret。管理者への応答の、source が table のときだけ */
+  webhookSecret?: string;
+}
+
+/** PUT /api/github/connection の本文 */
+export interface GitHubConnectionRequest {
+  token: string;
+  owner: string;
+  /** 未来のミリ秒。無期限は null */
+  expiresAt: number | null;
+}
+
 export interface GitHubRepoLinkRequest {
   teamId: string;
   /** owner/name */

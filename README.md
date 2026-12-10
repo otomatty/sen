@@ -166,21 +166,30 @@ bunx wrangler secret put ANTHROPIC_API_KEY
 
 ### 設定のしかた
 
-書き込みは個人のアクセストークン（fine-grained を推奨）で行い、リポジトリの Webhook で変更を受け取ります。
+書き込みは、sen-bot が発行した fine-grained の個人アクセストークン（PAT）で行い、リポジトリの Webhook で変更を受け取ります。トークンはワークスペースごとに、管理者が設定画面から登録します（`GET`・`PUT`・`DELETE /api/github/connection`）。D1 の `github_credentials` に、AES-GCM で暗号化して置きます（鍵はワークスペース ID に結び付けるので、別のワークスペースの行へ写しても復号できません）。
 
-1. GitHub で fine-grained の個人アクセストークンを作ります。対象は、連携するリポジトリです。権限は、Issues の読み書き、Pull requests の読み取り、Metadata の読み取りです。Webhook を自動で作るなら、Webhooks の読み書きも付けます。
-2. Webhook の secret を決めます。例：`openssl rand -hex 32`
-3. Worker に登録します。`GITHUB_WORKSPACE` は、ワークスペースの URL の名前です（例：`ses`）。
+1. 暗号化の鍵を Worker の secret に登録します。base64 の 32 バイトです。無いと、接続の登録は 503（「暗号化の鍵が設定されていません」）になります。
 
    ```bash
-   bunx wrangler secret put GITHUB_WORKSPACE
-   bunx wrangler secret put GITHUB_TOKEN
-   bunx wrangler secret put GITHUB_WEBHOOK_SECRET
+   openssl rand -base64 32 | bunx wrangler secret put GITHUB_TOKEN_KEY
    ```
 
-Webhook（Issues、Issue comments、Pull requests。JSON。secret 付き）は自動で作られます。手で作るときは、URL を `https://<Sen のドメイン>/api/github/webhook`、Content type を `application/json`、secret を環境変数 `GITHUB_WEBHOOK_SECRET` の値、イベントを Issues、Issue comments、Pull requests にします。
+2. GitHub で、sen-bot の fine-grained PAT を作ります。対象は、連携するリポジトリです。権限は、Issues の読み書き、Pull requests の読み取り、Metadata の読み取りです。Webhook を自動で作るなら、Webhooks の読み書きも付けます。
+3. 設定画面（または `PUT /api/github/connection`）で、トークン・連携先の Organization（またはユーザー）・期限を登録します。Webhook の secret は、初めて登録するときに Sen が作ります。
 
-連携されるのは `GITHUB_WORKSPACE` のワークスペースだけです。それ以外では、設定画面にこの区画は出ません。
+Webhook（Issues、Issue comments、Pull requests。JSON。secret 付き）は自動で作られます。sen-bot に Admin 権限が無く作れないときは、手で作ります。URL は `https://<Sen のドメイン>/api/github/webhook/<ワークスペース ID>`、Content type は `application/json`、secret は管理者が見られる接続の情報にある値、イベントは Issues、Issue comments、Pull requests です。
+
+#### 環境変数での設定（移行のあいだ）
+
+`github_credentials` に行が無いワークスペースは、これまでどおり環境変数で動きます（環境変数は消さなくてかまいません）。行を登録すると、そのワークスペースは表のトークンに切り替わります。設定画面で接続を外しても、環境変数のトークンには戻りません（外した行は「解除済み」として残り、つなぎ直すまで同期は止まります）。
+
+```bash
+bunx wrangler secret put GITHUB_WORKSPACE
+bunx wrangler secret put GITHUB_TOKEN
+bunx wrangler secret put GITHUB_WEBHOOK_SECRET
+```
+
+環境変数で動くワークスペースは、`GITHUB_WORKSPACE` の 1 つだけです。Webhook の URL は `https://<Sen のドメイン>/api/github/webhook`、secret は `GITHUB_WEBHOOK_SECRET` の値です。表のトークンに移ったあとも、既存の hook は古い受け口で受け付け続けます。hook を作り直すと、ワークスペースごとの受け口に移ります。
 
 手元で試すときは、`.env.local` に同じ名前で書きます。
 
@@ -188,28 +197,32 @@ Webhook（Issues、Issue comments、Pull requests。JSON。secret 付き）は�
 GITHUB_WORKSPACE=ses
 GITHUB_TOKEN=github_pat_xxxxxxxx
 GITHUB_WEBHOOK_SECRET=xxxxxxxx
+GITHUB_TOKEN_KEY=<openssl rand -base64 32 の出力>
 ```
 
 | 変数 | 内容 |
 | --- | --- |
-| `GITHUB_WORKSPACE` | 連携するワークスペースの URL の名前（例：`ses`） |
-| `GITHUB_TOKEN` | 個人のアクセストークン。対象リポジトリの Issues の読み書き、Pull requests の読み取り、Metadata の読み取り。Webhook を自動で作るなら Webhooks の読み書き |
-| `GITHUB_WEBHOOK_SECRET` | Webhook の secret |
+| `GITHUB_TOKEN_KEY` | ワークスペースごとのトークンと Webhook の secret を暗号化する鍵（base64 の 32 バイト）。`wrangler secret put` で登録します |
+| `GITHUB_WORKSPACE` | 移行のあいだ、環境変数で動かすワークスペースの URL の名前（例：`ses`） |
+| `GITHUB_TOKEN` | 同じく環境変数で動かすときの個人のアクセストークン。対象リポジトリの Issues の読み書き、Pull requests の読み取り、Metadata の読み取り。Webhook を自動で作るなら Webhooks の読み書き |
+| `GITHUB_WEBHOOK_SECRET` | 同じく環境変数で動かすときの Webhook の secret |
 | `GITHUB_SYNC_DELAY_MS` | Sen の変更を GitHub に送るまでの待ち時間（ミリ秒）。省略時は `3000`。0 は待たずに送ります |
 | `GITHUB_API_ORIGIN_FOR_TESTS` | E2E 用。`DEV_TOOLS=1` のときだけ有効で、`https://api.github.com` の代わりにこのオリジンへ送ります。本番では無視します |
 
 ### 仕組みと安全のために
 
-- Webhook の `X-Hub-Signature-256` を secret で HMAC-SHA256 し、長さを揃えて比べます。設定が無ければ 503、署名が無い・違うときは 401 です。同じ配送 ID は、もう一度処理しません。
+- Webhook の `X-Hub-Signature-256` を secret で HMAC-SHA256 し、長さを揃えて比べます。署名が無い・違うときは 401 です（環境変数の受け口は、設定が無ければ 503）。同じ配送 ID は、もう一度処理しません。ワークスペースごとの受け口（`/api/github/webhook/<ワークスペース ID>`）は、そのワークスペースの secret で確かめ、ほかのワークスペースのリポジトリの配送は 202 で無視します。
 - 受け付けたら、ワークスペースごとの Durable Object に渡してすぐ返します。処理は 1 件ずつです。突き合わせでは、いつも GitHub から最新の Issue を取り直して比べます。
 - Sen 側の変更は、`GITHUB_SYNC_DELAY_MS`（省略時 3 秒）待ってから送ります。GitHub 側の出来事は、待たずに順番に処理します。
 - 失敗したときは、30 秒、2 分、10 分、1 時間、6 時間後にやり直します。それでも失敗したら、課題の画面に理由が出ます。トークンが無効なときと、利用制限に達したときは、設定画面にも出ます。
-- トークンの値と secret は、画面・ログ・同期ログに出しません。設定画面には、トークンのユーザー名と、失敗した理由が出ます。
+- トークンの値と secret は、画面・ログ・同期ログ・監査ログに出しません（Webhook の secret だけは、hook を手で登録するために、管理者への接続の応答に含めます）。接続の情報には、トークンの末尾 4 文字とユーザー名、失敗した理由が出ます。
+- GitHub がトークンに 401 を返すと、接続は `invalid` になり、同期は止まります（待っている分は残ります）。管理者が新しいトークンを登録すると、続きから流れます。管理者が入れた期限を過ぎると `expired` になります（毎日の定期処理で確かめます）。どちらも監査ログに残ります。
+- ワークスペースを削除すると、GitHub の hook を消す後始末（`cleanup_jobs` の `github_hook`）が走ります。
 - GitHub のユーザー名は、本人確認をしません。各自が、自分のプロフィールに登録します。
 
 ### 制限
 
-- 連携できるのは、`GITHUB_WORKSPACE` の 1 つのワークスペースだけです。
+- 接続は 1 つのワークスペースにつき 1 つです。
 
 ## はじめかた（ローカル）
 

@@ -539,3 +539,36 @@ a.crumb:hover {
   text-align: center;
   line-height: 1.7;
 }
+
+.main-with-banner {
+  display: flex;
+  flex-direction: column;
+}
+.main-with-banner > .page {
+  flex: 1 1 0;
+  min-height: 0;
+  height: auto;
+}
+.github-banner {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 0 8px;
+  padding: 8px 12px;
+  border: 1px solid var(--warn);
+  border-radius: 8px;
+  color: var(--warn);
+  background: var(--panel);
+  font-size: 13px;
+}
+.github-banner[data-kind="invalid"] {
+  border-color: var(--danger);
+  color: var(--danger);
+}
+.github-banner a {
+  margin-left: auto;
+  color: inherit;
+  text-decoration: underline;
+  white-space: nowrap;
+}

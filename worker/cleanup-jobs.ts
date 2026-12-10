@@ -1,11 +1,14 @@
 import { all, first, run } from "./db";
 import type { Env } from "./env";
+import { GitHubError, deleteHook } from "./github/api";
+import { githubApiOrigin } from "./github/config";
+import { decryptSecret } from "./github/credentials";
 import { notifyRealtime, writeChanges, type Change } from "./sync";
 import { deleteWorkspaceFiles } from "./workspace-delete";
 
 export interface CleanupJob {
   id: string;
-  kind: "r2_workspace" | "sync";
+  kind: "r2_workspace" | "sync" | "github_hook";
   target: string;
   payload: string;
   group_id: string;
@@ -37,6 +40,8 @@ export async function runCleanupJob(env: Env, job: CleanupJob): Promise<void> {
     if (job.kind === "r2_workspace") {
       if (!files) throw new Error("R2 のバインディング FILES がありません");
       await deleteWorkspaceFiles(files, job.target);
+    } else if (job.kind === "github_hook") {
+      await deleteGitHubHook(env, job);
     } else if (await first(db, "SELECT 1 FROM workspaces WHERE id = ?", job.target)) {
       const lastSyncId = await writeChanges(db, job.target, JSON.parse(job.payload) as Change[]);
       await notifyRealtime(env, job.target, lastSyncId)
@@ -63,4 +68,34 @@ export async function runDueCleanupJobs(env: Env, includeFailed = false): Promis
     Date.now(), CLEANUP_LIMIT,
   );
   for (const job of jobs) await runCleanupJob(env, job);
+}
+
+/**
+ * 削除したワークスペースの hook を GitHub で消す。404 は成功とみなす。
+ * 予約の payload にはトークンの暗号文だけがある（ここで復号する）。失敗の文言にトークンは入らない。
+ */
+async function deleteGitHubHook(env: Env, job: CleanupJob): Promise<void> {
+  const payload = JSON.parse(job.payload) as {
+    source?: unknown; fullName?: unknown; hookId?: unknown; ciphertext?: unknown; iv?: unknown; urlKey?: unknown;
+  };
+  const fullName = typeof payload.fullName === "string" ? payload.fullName : "";
+  const slash = fullName.indexOf("/");
+  if (slash <= 0 || slash !== fullName.lastIndexOf("/") || slash === fullName.length - 1 || !Number.isSafeInteger(payload.hookId)) {
+    throw new Error("GitHub の hook の予約が不正です");
+  }
+  let token: string;
+  if (payload.source === "table") {
+    if (typeof payload.ciphertext !== "string" || typeof payload.iv !== "string") throw new Error("GitHub の hook の予約が不正です");
+    token = await decryptSecret(env, job.target, payload.ciphertext, payload.iv);
+  } else {
+    // 環境変数で動いていたワークスペース。今の環境変数が同じワークスペースのものでなければ、使えるトークンが無いので何もしない
+    token = env.GITHUB_TOKEN?.trim() ?? "";
+    if (!token || env.GITHUB_WORKSPACE?.trim() !== payload.urlKey) return;
+  }
+  try {
+    await deleteHook({ token, apiOrigin: githubApiOrigin(env) }, fullName.slice(0, slash), fullName.slice(slash + 1), payload.hookId as number);
+  } catch (e) {
+    if (e instanceof GitHubError && e.status === 404) return;
+    throw e;
+  }
 }

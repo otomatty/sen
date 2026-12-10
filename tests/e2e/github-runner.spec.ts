@@ -431,13 +431,7 @@ test("二次レート制限は権限エラーにせず、retry-after まで待�
     await withProcessors(async () => {
       processors.githubIssue = async () => {
         await getIssue(
-          {
-            workspaceKey: "runner",
-            token: GITHUB_TOKEN,
-            webhookSecret: "runner-secret",
-            delayMs: 0,
-            apiOrigin: `http://127.0.0.1:${GITHUB_PORT}`,
-          },
+          { token: GITHUB_TOKEN, apiOrigin: `http://127.0.0.1:${GITHUB_PORT}` },
           "acme",
           "widgets",
           1,
@@ -489,13 +483,7 @@ async function waitUntilRateLimitReset(status: 403 | 429): Promise<void> {
     await withProcessors(async () => {
       processors.githubIssue = async () => {
         await getIssue(
-          {
-            workspaceKey: "runner",
-            token: GITHUB_TOKEN,
-            webhookSecret: "runner-secret",
-            delayMs: 0,
-            apiOrigin: `http://127.0.0.1:${GITHUB_PORT}`,
-          },
+          { token: GITHUB_TOKEN, apiOrigin: `http://127.0.0.1:${GITHUB_PORT}` },
           "acme",
           "widgets",
           1,
@@ -559,6 +547,9 @@ test("Issue とコメントの一覧は古い順に 3,000 件で打ち切る", a
   const server: Server = await startGitHubMock();
   try {
     const cfg: GitHubConfig = {
+      source: "env",
+      workspaceId: "runner-id",
+      status: "active",
       workspaceKey: "runner",
       token: GITHUB_TOKEN,
       webhookSecret: "runner-secret",

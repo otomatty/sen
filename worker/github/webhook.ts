@@ -4,9 +4,9 @@
 import { all, first, run } from "../db";
 import type { Env, WorkspaceRow } from "../env";
 import { notifyRealtime, writeChanges } from "../sync";
-import { githubRealtime, isGitHubTarget } from "./config";
+import { githubRealtime, loadGitHubConfig } from "./config";
 import type { GitHubCommentEvent, GitHubIncoming, GitHubPullEvent } from "./events";
-import { acceptGitHubWebhook } from "./signature";
+import { acceptGitHubWebhook, acceptSignedWebhook } from "./signature";
 
 const PULL_ACTIONS = new Set(["opened", "edited", "reopened", "closed", "converted_to_draft", "ready_for_review"]);
 
@@ -15,9 +15,21 @@ interface RepoPayload {
   full_name?: unknown;
 }
 
-/** 設定が無ければ 503。署名が無いか違うなら 401。受け取れたら 202（ping と重複は 200） */
-export async function handleGitHubWebhook(request: Request, env: Env): Promise<Response> {
-  const accepted = await acceptGitHubWebhook(request, env);
+/**
+ * POST /api/github/webhook（環境変数の secret。GITHUB_WORKSPACE のワークスペース向け。表のトークンに移ったあとも受け付ける）と、
+ * POST /api/github/webhook/:workspaceId（そのワークスペースの接続の secret）。
+ * 設定が無ければ 503（環境変数の受け口）。署名が無いか違うなら 401（ワークスペースごとの受け口は、接続が無いときも 401）。
+ * 受け取れたら 202（ping と重複は 200）。届いたリポジトリが、その受け口のワークスペースのものでなければ 202 で無視する。
+ */
+export async function handleGitHubWebhook(request: Request, env: Env, workspaceId?: string): Promise<Response> {
+  let accepted: Response | { raw: string };
+  if (workspaceId === undefined) {
+    accepted = await acceptGitHubWebhook(request, env);
+  } else {
+    const ws = await first<WorkspaceRow>(env.DB, "SELECT * FROM workspaces WHERE id = ?", workspaceId);
+    const cfg = ws ? await loadGitHubConfig(env, ws) : null;
+    accepted = await acceptSignedWebhook(request, cfg?.source === "table" ? cfg.webhookSecret : "");
+  }
   if (accepted instanceof Response) return accepted;
   const raw = accepted.raw;
 
@@ -50,8 +62,16 @@ export async function handleGitHubWebhook(request: Request, env: Env): Promise<R
       repo.id,
     );
     if (!row) return new Response(null, { status: 202 });
+    // ワークスペースごとの受け口には、そのワークスペースのリポジトリの配送だけを受け付ける
+    if (workspaceId !== undefined && row.workspace_id !== workspaceId) return new Response(null, { status: 202 });
     const ws = await first<WorkspaceRow>(env.DB, "SELECT * FROM workspaces WHERE id = ?", row.workspace_id);
-    if (!ws || !isGitHubTarget(env, ws.url_key)) return new Response(null, { status: 202 });
+    if (!ws) return new Response(null, { status: 202 });
+    // 古い受け口（環境変数の secret）は GITHUB_WORKSPACE のワークスペース専用。表のトークンに移ったあとも、既存の hook のために受け付け続ける。
+    // ワークスペースごとの受け口は、表の接続のワークスペースだけ。
+    // 無効・期限切れのあいだも受け付けて、順番待ちに残す（動き出すのは、トークンを差し替えてから）。接続を外したワークスペースは捨てる
+    const cfg = await loadGitHubConfig(env, ws);
+    if (!cfg) return new Response(null, { status: 202 });
+    if (workspaceId === undefined ? ws.url_key !== env.GITHUB_WORKSPACE?.trim() : cfg.source !== "table") return new Response(null, { status: 202 });
 
     if (repo.fullName !== row.full_name) {
       try {
