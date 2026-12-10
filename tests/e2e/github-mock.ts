@@ -113,6 +113,8 @@ export const githubMock = {
   requests: [] as RecordedRequest[],
   /** POST /hooks が返すステータス。201 以外（403 など）のときは作らない */
   hookStatus: 201,
+  /** PATCH /hooks/:id が返すステータス。200 以外のときは更新しない */
+  hookUpdateStatus: 200,
   /** 担当者を含む作成・更新を 422 で断る */
   rejectAssignees: false,
   /** 次の一致するリクエストを 500 で一度だけ断る。資源は作らない */
@@ -142,6 +144,7 @@ export function resetGitHubMock() {
   githubMock.labels.clear();
   githubMock.requests = [];
   githubMock.hookStatus = 201;
+  githubMock.hookUpdateStatus = 200;
   githubMock.rejectAssignees = false;
   githubMock.failOnce = null;
   githubMock.loseOnce = null;
@@ -287,6 +290,10 @@ async function handle(req: IncomingMessage, res: ServerResponse) {
     const hook = githubMock.hooks.find((item) => item.id === id && item.fullName.toLowerCase() === fullName.toLowerCase());
     if (!hook) {
       send(404, { message: "Not Found" });
+      return;
+    }
+    if (githubMock.hookUpdateStatus !== 200) {
+      send(githubMock.hookUpdateStatus, { message: "Resource not accessible by integration" });
       return;
     }
     const input = body as { config?: { url?: string; secret?: string; content_type?: string } };

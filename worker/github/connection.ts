@@ -9,6 +9,7 @@ import { auditStatement } from "../audit";
 import { all, first, stmt } from "../db";
 import type { Env, WorkspaceRow } from "../env";
 import { MutationError } from "../mutations";
+import { notifyRealtime, writeChanges } from "../sync";
 import { GitHubError, getAccount, getOrg, getUser, updateHookSecret } from "./api";
 import {
   canDecryptSecret,
@@ -183,9 +184,10 @@ export async function expireGitHubCredentials(env: Env, now = Date.now()): Promi
 /** hook を自動で作ったリポジトリの hook に、新しい secret を設定する。ベストエフォート */
 async function refreshHookSecrets(env: Env, workspaceId: string, auth: GitHubAuth, secret: string, origin: string): Promise<void> {
   try {
-    const repos = await all<{ full_name: string; hook_id: number }>(
-      env.DB, "SELECT full_name, hook_id FROM github_repos WHERE workspace_id = ? AND hook_id IS NOT NULL", workspaceId,
+    const repos = await all<{ full_name: string; hook_id: number; team_id: string }>(
+      env.DB, "SELECT full_name, hook_id, team_id FROM github_repos WHERE workspace_id = ? AND hook_id IS NOT NULL", workspaceId,
     );
+    const switched: string[] = [];
     for (const repo of repos) {
       const slash = repo.full_name.indexOf("/");
       if (slash <= 0) continue;
@@ -197,13 +199,23 @@ async function refreshHookSecrets(env: Env, workspaceId: string, auth: GitHubAut
         console.error("github hook secret update failed", e instanceof GitHubError ? e.status : e instanceof Error ? e.name : "error");
         // 更新できなかった hook は手動の表示に切り替える（古い secret のまま 401 が続くのを防ぐ）
         try {
-          await stmt(env.DB,
+          const res = await stmt(env.DB,
             "UPDATE github_repos SET hook_id = NULL WHERE workspace_id = ? AND full_name = ? AND hook_id = ?",
             workspaceId, repo.full_name, repo.hook_id,
           ).run();
+          if ((res.meta?.changes ?? 0) > 0) switched.push(repo.team_id);
         } catch (e2) {
           console.error("github hook id clear failed", e2 instanceof Error ? e2.name : "error");
         }
+      }
+    }
+    // 手動の表示に切り替えたリポジトリを、画面（差分同期）へ配信する。失敗してもログだけ
+    if (switched.length > 0) {
+      try {
+        const last = await writeChanges(env.DB, workspaceId, switched.map((teamId) => ({ entity: "githubRepo" as const, entityId: teamId, op: "upsert" as const })));
+        await notifyRealtime(env, workspaceId, last);
+      } catch (e3) {
+        console.error("github repo publish failed", e3 instanceof Error ? e3.name : "error");
       }
     }
   } catch (e) {

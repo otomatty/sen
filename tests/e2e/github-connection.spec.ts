@@ -411,6 +411,88 @@ test.describe.serial("ワークスペースごとの GitHub の接続", () => {
 
 // 環境変数の対象（github-e2e）の接続を表に登録して外しても、環境変数のトークンに戻らない。
 // github-e2e はこのテストが作り、終わりに消す（github.spec.ts が、まっさらな github-e2e を作れるように）。
+test.describe.serial("鍵が変わったあとの Webhook secret の置き換え", () => {
+  test.describe.configure({ timeout: 90_000 });
+
+  const T1 = "github_pat_e2e_rekey_1111";
+  const T2 = "github_pat_e2e_rekey_2222";
+  const T3 = "github_pat_e2e_rekey_3333";
+  let server: Server | undefined;
+  let context: BrowserContext | undefined;
+  let admin: Page;
+  let ws = "";
+  let wsId = "";
+  let teamId = "";
+
+  test.beforeAll(async ({ browser }) => {
+    resetGitHubMock();
+    for (const token of [T1, T2, T3]) githubMock.validTokens.add(token);
+    addGitHubRepo("acme/rekey-widgets", { id: 5401 });
+    server = await startGitHubMock();
+    context = await browser.newContext();
+    admin = await context.newPage();
+    await devSignIn(admin, { name: "鍵替え 管理者" });
+    const created = await admin.request.post("/api/workspaces", { headers: CLIENT, data: { name: `鍵替え ${Date.now()}` } });
+    expect(created.ok(), await created.text()).toBeTruthy();
+    ws = ((await created.json()) as { workspaceKey: string }).workspaceKey;
+    const boot = await bootstrap(admin, ws);
+    wsId = boot.workspace.id;
+    teamId = boot.teams[0].id;
+  });
+
+  test.afterAll(async () => {
+    await admin?.request.delete(`/api/github/repos/${teamId}`, { params: { ws }, headers: CLIENT }).catch(() => undefined);
+    await context?.close();
+    await new Promise<void>((resolve, reject) => server?.close((err) => (err ? reject(err) : resolve())) ?? resolve());
+  });
+
+  const put = (token: string) => admin.request.put("/api/github/connection", { params: { ws }, headers: CLIENT, data: { token, owner: "acme", expiresAt: null } });
+  const corrupt = async () => {
+    const res = await admin.request.post("/api/dev/github/corrupt-webhook-secret", { params: { ws }, headers: CLIENT, data: {} });
+    expect(res.status(), await res.text()).toBe(200);
+    expect(await res.json()).toEqual({ corrupted: 1 });
+  };
+
+  test("secret を読めなくなっても、置き換えると自動の hook に新しい secret が届き、その secret の配送が通る", async () => {
+    expect((await put(T1)).status()).toBe(200);
+    const linked = await admin.request.post("/api/github/repos", { params: { ws }, headers: CLIENT, data: { teamId, repo: "acme/rekey-widgets" } });
+    expect(linked.status(), await linked.text()).toBe(200);
+    const before = (await getConnection(admin, ws)).webhookSecret!;
+    expect(githubMock.hooks.find((h) => h.fullName === "acme/rekey-widgets")?.secret).toBe(before);
+
+    await corrupt();
+    expect((await getConnection(admin, ws)).status).toBe("invalid");
+
+    expect((await put(T2)).status()).toBe(200);
+    const connection = await getConnection(admin, ws);
+    expect(connection.status).toBe("active");
+    expect(connection.webhookSecret).not.toBe(before);
+    expect(githubMock.hooks.find((h) => h.fullName === "acme/rekey-widgets")?.secret).toBe(connection.webhookSecret);
+    expect((await bootstrap(admin, ws)).githubRepos[0].hook).toBe("auto");
+
+    const ping = JSON.stringify({ zen: "ok", hook_id: 1 });
+    const url = `/api/github/webhook/${wsId}`;
+    expect((await deliver(admin, url, "ping", ping, connection.webhookSecret!)).status()).toBe(200);
+    expect((await deliver(admin, url, "ping", ping, before)).status()).toBe(401);
+  });
+
+  test("hook の secret を更新できなければ手動に切り替わり、その変更が同期で配信される", async () => {
+    await corrupt();
+    githubMock.hookUpdateStatus = 403;
+    const lastSyncId = (await bootstrap(admin, ws)).lastSyncId;
+    expect((await put(T3)).status()).toBe(200);
+    githubMock.hookUpdateStatus = 200;
+    expect((await getConnection(admin, ws)).status).toBe("active");
+
+    const boot = await bootstrap(admin, ws);
+    expect(boot.githubRepos[0].hook).toBe("manual");
+    const sync = await admin.request.get("/api/sync", { params: { ws, after: String(lastSyncId) } });
+    expect(sync.ok(), await sync.text()).toBeTruthy();
+    const { changes } = (await sync.json()) as { changes: { entity: string; entityId: string }[] };
+    expect(changes.some((c) => c.entity === "githubRepo" && c.entityId === teamId), JSON.stringify(changes)).toBe(true);
+  });
+});
+
 test.describe.serial("環境変数のワークスペースで接続を外す", () => {
   test.describe.configure({ timeout: 90_000 });
 

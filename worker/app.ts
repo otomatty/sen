@@ -837,6 +837,15 @@ export function createApp() {
     return c.json({ expired: await expireGitHubCredentials(c.env, now) });
   });
 
+  // 鍵を替えた状態をまねる：このワークスペースの Webhook secret を、今の鍵では復号できない値にする
+  app.post("/dev/github/corrupt-webhook-secret", requireDevTools, requireUser, requireWorkspace, async (c) => {
+    const res = await stmt(c.env.DB,
+      "UPDATE github_credentials SET webhook_secret_ciphertext = ? WHERE workspace_id = ?",
+      "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", c.get("workspace").id,
+    ).run();
+    return c.json({ corrupted: res.meta?.changes ?? 0 });
+  });
+
   app.post("/dev/github/reconcile", requireUser, requireWorkspace, async (c) => {
     if (c.env.DEV_TOOLS !== "1") return err(c, "無効です", 404);
     await requestWorkspaceGitHubReconcile(c.env, c.get("workspace"));
