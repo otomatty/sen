@@ -140,11 +140,9 @@ export class WorkspaceRealtime extends DurableObject<Env> {
 
   /**
    * GitHub または Google Chat の順番待ちの時刻になると呼ばれる。
-   * 以前のスプレッドシート連携が残した状態（キー "sheets"）があれば消す。シートの次の予約はしない。
    * それぞれの順番待ちを処理し、次のアラームを早い方の時刻に合わせる。
    */
   async alarm() {
-    await this.ctx.storage.delete("sheets");
     await Promise.all([
       this.github.alarm().catch((e) => {
         console.error("GitHub のアラーム処理に失敗しました", e instanceof Error ? e.name : "Error");
