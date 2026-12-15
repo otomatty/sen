@@ -66,7 +66,7 @@ function runner(storage: DurableObjectStorage, signal: () => Promise<void> = asy
   return new GitHubSyncRunner(storage, {} as Env, signal);
 }
 
-/** WorkspaceRealtime のアラーム。シートの時刻は使わず、キー "sheets" は処理のときに消す */
+/** GitHub と Google Chat が共有する WorkspaceRealtime のアラームを確かめる */
 async function runAlarmChild(): Promise<void> {
   const bunTest = (await import("bun:" + "test")) as {
     mock: { module(specifier: string, factory: () => unknown): void };
@@ -102,9 +102,9 @@ async function runAlarmChild(): Promise<void> {
   const saved = processors.issue;
   try {
     const storage = alarmStorage();
-    const sheetAt = clock.now + 500;
-    await storage.put("sheets", { nextAt: sheetAt, lastAttemptAt: null, lastSuccessAt: null, lastError: null, retries: 0, origin: null });
-    await storage.setAlarm(sheetAt);
+    const chatAt = clock.now + 60_000;
+    await storage.put("gchat:issue:issue-2", { nextAt: chatAt });
+    await storage.setAlarm(chatAt);
     const realtime = new loaded.WorkspaceRealtime({ storage, setWebSocketAutoResponse() {} }, {} as Env);
     const marked = await realtime.fetch(
       new Request("https://realtime/github/mark", {
@@ -116,8 +116,7 @@ async function runAlarmChild(): Promise<void> {
     const meta = await storage.get<{ nextAt: number | null }>("gh:meta");
     assert(meta?.nextAt != null, "GitHub の nextAt が無い");
     assertEqual(await storage.getAlarm(), meta.nextAt);
-    assert(meta.nextAt !== sheetAt, "アラームが以前の連携の時刻に合っている");
-    assert((await storage.get("sheets")) != null, "処理の前に sheets が消えている");
+    assert(meta.nextAt < chatAt, "GitHub の処理が先に来る想定");
 
     let ran = 0;
     processors.issue = async () => {
@@ -125,7 +124,6 @@ async function runAlarmChild(): Promise<void> {
     };
     await realtime.alarm();
     assertEqual(ran, 0);
-    assertEqual(await storage.get("sheets"), undefined);
     assert(await storage.get("gh:dirty:issue:issue-1"), "期限前の順番待ちが消えている");
     const waiting = await storage.get<{ nextAt: number | null }>("gh:meta");
     assertEqual(await storage.getAlarm(), waiting?.nextAt ?? null);
@@ -133,8 +131,11 @@ async function runAlarmChild(): Promise<void> {
     clock.now = meta.nextAt;
     await realtime.alarm();
     assertEqual(ran, 1);
-    assertEqual(await storage.get("sheets"), undefined);
     assertEqual(await storage.get("gh:dirty:issue:issue-1"), undefined);
+    assertEqual(await storage.getAlarm(), chatAt);
+
+    await storage.delete("gchat:issue:issue-2");
+    await realtime.alarm();
     assertEqual(await storage.getAlarm(), null);
   } finally {
     processors.issue = saved;
@@ -415,7 +416,7 @@ test("送信と取り込みのやり直しは重複も消失もしない", () =>
   if (run.status !== 0) throw new Error([run.error?.message, run.stdout, run.stderr].filter(Boolean).join("\n"));
 });
 
-test("アラームは GitHub の nextAt だけに合い、以前の連携の状態は消える", () => {
+test("アラームは GitHub の処理後に Google Chat の待機時刻へ切り替わる", () => {
   const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
   const run = spawnSync("bun", ["tests/e2e/github-runner.spec.ts", "--alarm-child"], { cwd: root, encoding: "utf8", timeout: 120_000 });
   if (run.status !== 0) throw new Error([run.error?.message, run.stdout, run.stderr].filter(Boolean).join("\n"));
